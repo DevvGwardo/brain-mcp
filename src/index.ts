@@ -5,7 +5,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { z } from 'zod';
 import { basename, dirname, join, resolve } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { closeSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, lstatSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
@@ -15,15 +15,16 @@ import { createEmbeddingProvider } from './embeddings.js';
 import { TaskRouter } from './router.js';
 import { registerAutopilot, minimalAgentPrompt } from './autopilot.js';
 import { compileWorkflow } from './workflow.js';
-import { spawnWithRecovery, cleanupSpawnTempFiles, freshestMtime, reconcileSessionExit } from './spawn-recovery.js';
+import { spawnWithRecovery, freshestMtime } from './spawn-recovery.js';
 import { renderTool } from './renderer.js';
 import { createServerLogger } from './server-log.js';
 import { registerTmuxSessionRuntime, sh, tmux, tmuxTry } from './tmux-runtime.js';
-import { enqueueDaemonWatch, watcherModeFromEnv } from './agent-watcher.js';
+import { enqueueDaemonWatch } from './agent-watcher.js';
 import { SPAWN_TMP_PREFIX, defaultAgentTimeoutSec } from './constants.js';
-import { agentEnvShellPairs } from './agent-env.js';
+import { buildAgentEnv } from './agent-env.js';
 import { git, gitTry } from './git-runtime.js';
-import { attachTmuxWatcherFinalizer } from './watcher-finalizer.js';
+import { cliCommand, envPrefix, launcherPaneCommand, withShellTimeout, writeLauncher } from './index-helpers/spawn-cmd.js';
+import { prepareAgentWorkspace, sanitizeName, sweepStaleWorkspaces } from './index-helpers/workspace.js';
 
 // ── Schema helpers (string-coercion for transports that stringify params) ──
 // Some MCP bridges (e.g. Telegram → Hermes) serialize every tool argument as
@@ -167,6 +168,7 @@ const TEMP_FILE_PATTERNS = [
   }
 })();
 
+const preRegisteredSession = !!process.env.BRAIN_SESSION_ID;
 let sessionId: string | null = process.env.BRAIN_SESSION_ID || null;
 let spawnedAgentCount = 0;
 
@@ -175,7 +177,7 @@ let spawnedAgentCount = 0;
 // (e.g. spawn process died before the agent could call back). This prevents failed
 // spawns from polluting metrics as "active working" sessions.
 const GHOST_SWEEP_INTERVAL_MS = 30_000; // every 30 seconds
-setInterval(() => {
+const ghostSweepTimer = setInterval(() => {
   try {
     const cleaned = db.sweepGhostSessions(3); // 3-minute threshold for ghosts
     if (cleaned > 0) {
@@ -241,53 +243,43 @@ function compileWorkflowForRoom(
   });
 }
 
-type IsolationMode = 'shared' | 'snapshot';
+const WORKSPACE_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-function sanitizeName(value: string): string {
-  return value.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48) || 'agent';
+function sweepWorkspaces(): void {
+  try {
+    const inUse = new Set<string>();
+    for (const a of db.getAgentHealth()) {
+      if (a.status === 'done' || a.status === 'failed') continue;
+      const metadata = db.getSession(a.id)?.metadata;
+      if (!metadata) continue;
+      try {
+        const ws = JSON.parse(metadata)?.workspace;
+        if (typeof ws === 'string') inUse.add(ws);
+      } catch { /* skip */ }
+    }
+    const removed = sweepStaleWorkspaces(inUse, WORKSPACE_MAX_AGE_MS);
+    if (removed > 0) serverLog.log(`removed ${removed} stale snapshot workspace(s)`);
+  } catch { /* best effort */ }
 }
-
-function prepareAgentWorkspace(baseCwd: string, agentName: string, isolation: IsolationMode): string {
-  if (isolation === 'shared') return baseCwd;
-
-  const isolatedRoot = join(tmpdir(), 'brain-isolated-workspaces');
-  mkdirSync(isolatedRoot, { recursive: true });
-  const workspacePath = join(isolatedRoot, `${Date.now()}-${sanitizeName(agentName)}`);
-
-  cpSync(baseCwd, workspacePath, {
-    recursive: true,
-    force: true,
-    filter: (src) => {
-      const name = basename(src);
-      return !['node_modules', '.git', '.DS_Store', '.cron-logs'].includes(name);
-    },
-  });
-
-  for (const sharedName of ['node_modules', '.venv', 'venv']) {
-    const source = join(baseCwd, sharedName);
-    const target = join(workspacePath, sharedName);
-    if (!existsSync(source) || existsSync(target)) continue;
-    const type = lstatSync(source).isDirectory() ? 'dir' : 'file';
-    symlinkSync(source, target, type as 'dir' | 'file');
-  }
-
-  return workspacePath;
-}
+sweepWorkspaces();
 
 function insideTmuxSession(): boolean {
   return tmuxTry(['display-message', '-p', '']) !== null;
 }
 
+// Targets use tmux window/pane ids so base-index / pane-base-index settings don't matter.
 function createDetachedTmuxSession(baseName: string, windowName = 'brain'): {
   sessionName: string;
   windowTarget: string;
+  paneTarget: string;
   attachCommand: string;
 } {
   const sessionName = `brain-${sanitizeName(baseName)}-${Date.now().toString().slice(-6)}`;
-  tmux(['new-session', '-d', '-s', sessionName, '-n', windowName]);
+  const [windowId, paneId] = tmux(['new-session', '-d', '-s', sessionName, '-n', windowName, '-P', '-F', '#{window_id} #{pane_id}']).split(' ');
   return {
     sessionName,
-    windowTarget: `${sessionName}:0`,
+    windowTarget: windowId,
+    paneTarget: paneId,
     attachCommand: `tmux attach -t ${sessionName}`,
   };
 }
@@ -382,11 +374,39 @@ function ensureSession(): string {
 
 // ── Cleanup on exit ──
 
+// Set once this session spawns or supervises agents; children reference it via parent_session_id.
+let isLead = false;
+let leadWatchdog: ReturnType<typeof setInterval> | null = null;
+let cleanedUp = false;
+
+function hasChildSessions(sid: string): boolean {
+  for (const a of db.getAgentHealth()) {
+    const metadata = db.getSession(a.id)?.metadata;
+    if (!metadata) continue;
+    try {
+      if (JSON.parse(metadata)?.parent_session_id === sid) return true;
+    } catch { /* skip */ }
+  }
+  return false;
+}
+
+// Spawned agents (BRAIN_SESSION_ID from env) keep their pre-registered row so the
+// spawner's exit reconciliation still sees status/exit code/progress. Leads keep
+// theirs too (marked done) so children's parent tracking stays intact. Only ad-hoc
+// sessions with no children are deleted.
 function cleanup(removeSessionRecord = true) {
+  if (cleanedUp) return;
+  cleanedUp = true;
   if (sessionId) {
     try {
-      if (removeSessionRecord) db.removeSession(sessionId);
-      else db.releaseAllClaims(sessionId);
+      if (!removeSessionRecord || preRegisteredSession) {
+        db.releaseAllClaims(sessionId);
+      } else if (isLead || hasChildSessions(sessionId)) {
+        db.releaseAllClaims(sessionId);
+        db.pulse(sessionId, 'done', 'lead session ended');
+      } else {
+        db.removeSession(sessionId);
+      }
     } catch { /* best effort */ }
   }
   try { db.close(); } catch { /* best effort */ }
@@ -403,9 +423,20 @@ function handleFatal(kind: string, error: unknown) {
   process.exit(1);
 }
 
-process.on('exit', cleanup);
-process.on('SIGINT', () => { cleanup(); process.exit(0); });
-process.on('SIGTERM', () => { cleanup(); process.exit(0); });
+let shuttingDown = false;
+
+function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearInterval(ghostSweepTimer);
+  if (leadWatchdog) clearInterval(leadWatchdog);
+  cleanup();
+  process.exit(code);
+}
+
+process.on('exit', () => cleanup());
+process.on('SIGINT', () => shutdown(0));
+process.on('SIGTERM', () => shutdown(0));
 process.on('uncaughtException', (err) => handleFatal('uncaughtException', err));
 process.on('unhandledRejection', (reason) => handleFatal('unhandledRejection', reason));
 
@@ -443,7 +474,7 @@ HOW TO ORCHESTRATE:
 7. auto_gate — run continuous integration gate until all errors are fixed
 8. respawn — if an agent fails, respawn with recovery context
 9. remember — store discoveries for future sessions
-10. brain_metrics — track agent performance over time
+10. metrics — track agent performance over time
 
 TASK DAG (for complex work):
 - plan — create tasks with dependencies: types → implementation → tests
@@ -473,8 +504,8 @@ AUTO-RECOVERY:
 - The replacement knows what the previous agent was doing and picks up where it left off
 
 PERFORMANCE TRACKING:
-- brain_metrics — view success rates, duration, error counts per agent
-- brain_metric_record — record outcome after a task completes
+- metrics — view success rates, duration, error counts per agent (view=... for spawn/daemon breakdowns)
+- metric_record — record outcome after a task completes
 - Use this data to optimize: which models for which tasks, which patterns work
 
 HERMES/MINIMAX TOOL-NAMING RULE:
@@ -482,12 +513,11 @@ HERMES/MINIMAX TOOL-NAMING RULE:
 - Do NOT prepend "brain_" yourself when calling tools through Hermes. Hermes/MCP adds server namespacing automatically.
 - If the client shows names like mcp_brain_status or mcp_brain_get, use those exact names from the picker instead of inventing brain_brain_* forms.
 
-IMPORTANT: When the user asks for parallel agents, visible agent windows, tmux panes, wake, swarm, tmux_wake, or tmux_swarm:
+IMPORTANT: When the user asks for parallel agents, visible agent windows, tmux panes, wake, swarm, brain_wake, or brain_swarm:
 - MUST call this MCP server's wake/swarm tools directly.
 - MUST NOT use the client's built-in Agent/delegate/background-agent feature.
 - MUST NOT summarize what would happen instead of calling the tool.
 - The whole point of wake/swarm is to spawn real external CLI sessions the user can watch in tmux.
-- If the user asks for new Claude Code sessions specifically, prefer the explicit aliases claude_code_wake / claude_code_swarm.
 
 SIMPLIFIED INTERFACE: The "control" meta-tool wraps all coordination into one tool call with an action parameter.
 Spawned agents should use control(action=...) instead of individual tools. It handles heartbeats, file locking, and checkpoints automatically.`,
@@ -502,33 +532,22 @@ const rawTool = server.tool.bind(server);
 const exposeLegacyAliases =
   process.env.BRAIN_LEGACY_ALIASES === '1' ||
   process.env.BRAIN_LEGACY_ALIASES === 'true';
+// brain_wake / brain_swarm are referenced by user skills, so they stay registered.
 const explicitToolAliases: Record<string, string[]> = {
-  wake: ['tmux_wake', 'brain_wake', 'claude_code_wake', 'claude_session_wake'],
-  swarm: ['tmux_swarm', 'brain_swarm', 'claude_code_swarm', 'claude_session_swarm'],
+  wake: ['brain_wake'],
+  swarm: ['brain_swarm'],
 };
 const _registeredTools = new Set<string>();
 (server as any).tool = ((name: string, ...args: any[]) => {
-  const brainName = name.startsWith('brain_') ? name : `brain_${name}`;
-  const aliases = explicitToolAliases[name] || [];
-  if (
-    exposeLegacyAliases &&
-    !name.startsWith('brain_') &&
-    name !== 'control' &&
-    !_registeredTools.has(brainName)
-  ) {
-    (rawTool as any)(brainName, ...args);
-  }
-  for (const alias of aliases) {
-    if (!_registeredTools.has(alias)) {
-      (rawTool as any)(alias, ...args);
-      _registeredTools.add(alias);
-    }
-  }
-  _registeredTools.add(name);
+  const names = [name, ...(explicitToolAliases[name] || [])];
   if (exposeLegacyAliases && !name.startsWith('brain_') && name !== 'control') {
-    _registeredTools.add(brainName);
+    names.push(`brain_${name}`);
   }
-  (rawTool as any)(name, ...args);
+  for (const n of names) {
+    if (_registeredTools.has(n)) continue;
+    _registeredTools.add(n);
+    (rawTool as any)(n, ...args);
+  }
 }) as typeof server.tool;
 
 // ═══════════════════════════════════════
@@ -558,116 +577,23 @@ Call with enabled=true at the start of a session to save tokens.`,
 );
 
 // ═══════════════════════════════════════
-//  Metrics & Observability
-// ═══════════════════════════════════════
-
-server.tool(
-  'brain_metrics',
-  `Query agent and spawn metrics for observability. Returns:
-- summary: per-agent aggregate (success/fail rates, avg duration, spawn timing)
-- history: individual metric records (last N)
-- spawn_summary: spawn success/fail rates, avg spawn duration, resource usage
-- spawn_history: individual spawn records
-- spawn_trend: hourly time-series of spawn activity over the last N hours
-- model_metrics: performance breakdown by model
-- session_resources: current resource usage for active sessions
-- daemon_summary: spawn count + success rate broken down by transport (tmux-bash | tmux-daemon | headless) — use during BRAIN_WATCHER_MODE=daemon burn-in`,
-  {
-    view: z.enum(['summary', 'history', 'spawn_summary', 'spawn_history', 'spawn_trend', 'model_metrics', 'session_resources', 'daemon_summary'])
-      .optional().describe('Which metrics view to return (default: summary)'),
-    agent: z.string().optional().describe('Filter metrics to a specific agent name'),
-    limit: cNum().optional().describe('Max records for history views (default: 50)'),
-    hours: cNum().optional().describe('Hours for spawn_trend (default: 24)'),
-  },
-  async ({ view, agent, limit, hours }) => {
-    ensureSession();
-    const l = limit ?? 50;
-    const h = hours ?? 24;
-
-    switch (view) {
-      case 'history':
-        return reply(db.getMetrics(room, agent, l));
-      case 'spawn_summary':
-        return reply(db.getSpawnMetricsSummary(room));
-      case 'spawn_history':
-        return reply(db.getSpawnMetrics(room, agent, l));
-      case 'spawn_trend':
-        return reply(db.getSpawnTimingTrend(room, h));
-      case 'model_metrics':
-        return reply(db.getModelMetrics(room));
-      case 'session_resources': {
-        const sessions = db.getSessions(room);
-        return reply(sessions.map((s: any) => ({
-          id: s.id, name: s.name, status: s.status,
-          spawn_timing_seconds: s.spawn_timing_seconds,
-          memory_usage_bytes: s.memory_usage_bytes,
-          cpu_usage_percent: s.cpu_usage_percent,
-          last_heartbeat: s.last_heartbeat,
-        })));
-      }
-      case 'daemon_summary':
-        // Phase 5.3 / 6 view — daemon-vs-bash latency + success-rate breakdown.
-        // Useful during burn-in to confirm the daemon path is being exercised
-        // and to compare it against the legacy bash watcher.
-        return reply(db.getDaemonSummary(room));
-      default: {
-        // Default summary: agent task metrics + spawn metrics side by side
-        const agentMetrics = db.getMetricsSummary(room);
-        const spawnMetrics = db.getSpawnMetricsSummary(room);
-        const trend = db.getSpawnTimingTrend(room, h);
-        return reply({ agent_metrics: agentMetrics, spawn_metrics: spawnMetrics, spawn_trend: trend });
-      }
-    }
-  }
-);
-
-server.tool(
-  'brain_metric_record',
-  `Record the outcome of an agent task for metrics tracking. Call this when a task completes (success or failure).`,
-  {
-    agent_name: z.string().describe('Name of the agent that completed the task'),
-    agent_id: z.string().optional().describe('Agent session ID'),
-    model: z.string().optional().describe('Model used (e.g. claude-sonnet-4-5)'),
-    task_description: z.string().optional().describe('What the agent was trying to do'),
-    duration_seconds: cNum().optional().describe('How long the task took'),
-    gate_passes: cNum().optional().describe('Number of gate passes'),
-    tsc_errors: cNum().optional().describe('TypeScript errors at gate'),
-    contract_mismatches: cNum().optional().describe('Contract mismatches found'),
-    files_changed: cNum().optional().describe('Files modified'),
-    outcome: z.enum(['success', 'failed', 'unknown']).optional().describe('Task outcome (default: success)'),
-  },
-  async (params) => {
-    ensureSession();
-    const { agent_name, agent_id, model, task_description, duration_seconds,
-      gate_passes, tsc_errors, contract_mismatches, files_changed, outcome } = params;
-    db.recordMetric(room, agent_name, agent_id ?? null, {
-      model, task_description, duration_seconds,
-      gate_passes: gate_passes ?? 0, tsc_errors: tsc_errors ?? 0,
-      contract_mismatches: contract_mismatches ?? 0,
-      files_changed: files_changed ?? 0, outcome: outcome ?? 'success',
-    });
-    return reply({ ok: 1, agent_name, outcome: outcome ?? 'success' });
-  }
-);
-
-// ═══════════════════════════════════════
 //  Agent watcher daemon health
 // ═══════════════════════════════════════
 
 server.tool(
   'brain_daemon_status',
   `At-a-glance health check for the agent-watcher daemon. Returns:
-- mode: 'daemon' or 'bash' (current BRAIN_WATCHER_MODE)
+- mode: always 'daemon' (the agent-watcher daemon is the only tmux watcher)
 - daemon: { running, pid, alive, lock_acquired_at } — is the daemon process alive?
 - watches: { ready_wait, running, terminal_pane_closed, terminal_timeout, terminal_watcher_error } — counts by status (last 1h for terminal)
 - detached_sessions: brain-* tmux sessions with active watches (informational; daemon kills empty ones automatically unless BRAIN_KEEP_DETACHED_SESSION=1)
 - defaults: BRAIN_DEFAULT_AGENT_TIMEOUT (effective seconds)
 
-Use during burn-in to confirm daemon is the active spawn-watcher.`,
+Use to confirm the daemon is alive and watching spawned tmux panes.`,
   {},
   async () => {
     ensureSession();
-    const mode = process.env.BRAIN_WATCHER_MODE === 'daemon' ? 'daemon' : 'bash';
+    const mode = 'daemon';
     const lockRow = db.daemonLock_record('agent-watcher');
     let alive = false;
     if (lockRow) {
@@ -1402,7 +1328,7 @@ Behavior:
 Automatically: registers as lead, creates a task plan, spawns all agents, starts watchdog.
 Use brain_agents to monitor, brain_auto_gate when done.
 
-MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_code_swarm", or "claude_session_swarm", use this tool.`,
+MiniMax/Claude hint: if the user asks for "brain_swarm", "tmux swarm", or new Claude Code sessions, use this tool.`,
   {
     task: z.string().describe('The overall task to accomplish'),
     agents: cArr(z.object({
@@ -1461,23 +1387,24 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
         // queued → working (on first agent heartbeat) → done/failed
         db.pulse(agentSessionId, 'queued', `swarm queued; depends_on=${JSON.stringify(agentCfg.depends_on)}`);
 
-        // Build env (explicit allowlist + brain-mcp coords)
-        const childEnvParts = agentEnvShellPairs({
+        const coordEnv = {
           BRAIN_ROOM: room,
           BRAIN_SESSION_ID: agentSessionId,
           BRAIN_SESSION_NAME: agentName,
-        });
+        };
 
         const agentModel = agentCfg.model || defaultModel;
         const cliType: 'claude' | 'hermes' | 'other' =
           (cliBase === 'claude' || cliBase.includes('claude')) ? 'claude' :
           (cliBase === 'hermes' || cliBase.includes('hermes')) ? 'hermes' :
           'other';
+        const cliCmd = cliCommand(cliBase);
+        const hermesModelEnv = cliType === 'hermes' && agentModel ? { HERMES_MODEL: agentModel } : {};
 
         db.recordSpawnStarted(
           room, agentName, agentSessionId, agentCfg.task, agentSessionId,
           cliType === 'claude' ? 'claude' : cliType === 'hermes' ? 'hermes' : 'unknown',
-          !useVisibleTmux ? 'headless' : (watcherModeFromEnv() === 'daemon' ? 'tmux-daemon' : 'tmux-bash'),
+          !useVisibleTmux ? 'headless' : 'tmux-daemon',
         );
 
         // Use minimal autopilot prompt — works for ALL CLIs
@@ -1489,7 +1416,6 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
           workspacePath,
         });
 
-        const childEnv = childEnvParts.join(' ');
         const ts = Date.now();
         const tmpDir = mkdtempSync(join(tmpdir(), SPAWN_TMP_PREFIX));
         const logFile = join(tmpDir, 'agent.log');
@@ -1497,15 +1423,17 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
         writeFileSync(promptFile, prompt);
 
         if (!useVisibleTmux) {
+          // Secrets reach the child via spawnWithRecovery's env object; only
+          // non-secret coordination vars go on the command line.
+          const envCmd = envPrefix({ ...coordEnv, ...hermesModelEnv });
           let headlessCmd: string;
           if (cliType === 'claude') {
             const modelFlag = agentModel ? ` --model ${sh(agentModel)}` : '';
-            headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} claude -p${modelFlag} --dangerously-skip-permissions < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
+            headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} -p${modelFlag} --dangerously-skip-permissions < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
           } else if (cliType === 'hermes') {
-            const hermesModelEnv = agentModel ? `HERMES_MODEL=${sh(agentModel)}` : '';
-            headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${hermesModelEnv} hermes chat -q ${sh(prompt)} -Q --yolo > ${sh(logFile)} 2>&1`;
+            headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} chat -q ${sh(prompt)} -Q --yolo > ${sh(logFile)} 2>&1`;
           } else {
-            headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} cat ${sh(promptFile)} | ${sh(cliBase)} > ${sh(logFile)} 2>&1`;
+            headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
           }
 
           const spawnResult = await spawnWithRecovery(
@@ -1514,7 +1442,7 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
             agentSessionId,
             agentName,
             agentCfg.task,
-            headlessCmd,
+            withShellTimeout(headlessCmd, defaultAgentTimeoutSec(), logFile),
             logFile,
           );
 
@@ -1529,22 +1457,23 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
           continue;
         }
 
-        let tmuxCmd: string;
+        let paneCli: string;
         if (cliType === 'claude') {
           const modelFlag = agentModel ? ` --model ${sh(agentModel)}` : '';
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} claude${modelFlag} --dangerously-skip-permissions`;
+          paneCli = `${cliCmd}${modelFlag} --dangerously-skip-permissions`;
         } else if (cliType === 'hermes') {
-          const hermesModelEnv = agentModel ? `HERMES_MODEL=${sh(agentModel)}` : '';
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${hermesModelEnv} hermes --yolo`;
+          paneCli = `${cliCmd} --yolo`;
         } else {
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)}`;
+          paneCli = cliCmd;
         }
+        const launcher = writeLauncher(tmpDir, buildAgentEnv({ ...coordEnv, ...hermesModelEnv }), workspacePath, paneCli);
+        const tmuxCmd = launcherPaneCommand(launcher);
 
         let target: string;
         if (detachedTmux && spawned.length === 0) {
           tmux(['rename-window', '-t', detachedTmux.windowTarget, agentName]);
-          tmux(['respawn-pane', '-k', '-t', `${detachedTmux.windowTarget}.0`, tmuxCmd]);
-          target = tmux(['display-message', '-p', '-t', `${detachedTmux.windowTarget}.0`, '#{pane_id}']);
+          tmux(['respawn-pane', '-k', '-t', detachedTmux.paneTarget, tmuxCmd]);
+          target = detachedTmux.paneTarget;
         } else if (detachedTmux) {
           target = tmux(['split-window', '-h', '-t', detachedTmux.windowTarget, '-P', '-F', '#{pane_id}', tmuxCmd]);
         } else {
@@ -1578,86 +1507,22 @@ MiniMax/Claude hint: if the user asks for "tmux_swarm", "brain_swarm", "claude_c
         const exitCmd = cliType === 'hermes' ? '/quit' : '/exit';
         const bufferName = `brain-${ts}-${sanitizeName(agentName)}`;
         registerTmuxSessionRuntime(db, agentSessionId, target);
-        if (watcherModeFromEnv() === 'daemon') {
-          const ready = cliType === 'hermes' ? ['hermes', '>>', '❯'] : ['❯'];
-          const fallback = cliType === 'hermes'
+        enqueueDaemonWatch(db, {
+          pane_id: target,
+          session_id: agentSessionId,
+          ready_strategy: 'wait',
+          ready_markers: cliType === 'hermes' ? ['hermes', '>>', '❯'] : ['❯'],
+          fallback_markers: cliType === 'hermes'
             ? ['tools', 'model', 'ready']
-            : ['high effort', 'bypass perm', 'accept edits'];
-          enqueueDaemonWatch(db, {
-            pane_id: target,
-            session_id: agentSessionId,
-            ready_strategy: 'wait',
-            ready_markers: ready,
-            fallback_markers: fallback,
-            exit_command: exitCmd,
-            kill_grace_sec: 5,
-            timeout_sec: defaultAgentTimeoutSec(),
-            prompt_path: promptFile,
-            buffer_name: bufferName,
-            finalizer_kind: 'reconcile',
-            tmux_session_name: detachedTmux?.sessionName ?? null,
-          });
-        } else {
-          const readyPatterns = cliType === 'hermes'
-            ? `echo "$CONTENT" | grep -q "hermes\\|>>\\|❯" 2>/dev/null`
-            : `echo "$CONTENT" | LC_ALL=C grep -qF $'\\xe2\\x9d\\xaf' 2>/dev/null`;
-          const fallbackReady = cliType === 'hermes'
-            ? `echo "$CONTENT" | grep -q "tools\\|model\\|ready" 2>/dev/null`
-            : `echo "$CONTENT" | grep -q "high effort\\|bypass perm\\|accept edits" 2>/dev/null`;
-          const watcherFile = join(tmpDir, 'watch.sh');
-          const watcherStateFile = join(tmpDir, 'watch.state');
-          const watcherContent = `#!/bin/bash
-TARGET="${target}"
-PROMPT="${promptFile}"
-BUFFER="${bufferName}"
-ABSOLUTE_TIMEOUT=${defaultAgentTimeoutSec()}
-START_TIME=$(date +%s)
-STATE_FILE="${watcherStateFile}"
-
-check_timeout() {
-  ELAPSED=$(( $(date +%s) - START_TIME ))
-  if [ $ABSOLUTE_TIMEOUT -gt 0 ] && [ $ELAPSED -ge $ABSOLUTE_TIMEOUT ]; then
-    printf '%s\n' "timeout" > "$STATE_FILE"
-    tmux send-keys -t "$TARGET" "${exitCmd}" Enter 2>/dev/null
-    sleep 5
-    tmux kill-pane -t "$TARGET" 2>/dev/null
-    exit 0
-  fi
-}
-
-READY=0
-for i in $(seq 1 60); do
-  sleep 2
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || exit 0
-  CONTENT=$(tmux capture-pane -t "$TARGET" -p 2>/dev/null)
-  if ${readyPatterns}; then
-    READY=1; break
-  fi
-  if ${fallbackReady}; then
-    READY=1; break
-  fi
-done
-[ $READY -eq 0 ] && sleep 15
-
-tmux load-buffer -b "$BUFFER" "$PROMPT"
-tmux paste-buffer -b "$BUFFER" -t "$TARGET"
-sleep 0.5
-tmux send-keys -t "$TARGET" Enter
-tmux delete-buffer -b "$BUFFER" 2>/dev/null
-rm -f "$PROMPT"
-
-while true; do
-  sleep 5
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || break
-done
-printf '%s\n' "pane_closed" > "$STATE_FILE"
-`;
-          writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
-          const watcher = spawn('bash', [watcherFile], { detached: true, stdio: 'ignore' });
-          attachTmuxWatcherFinalizer(db, watcher, agentSessionId, watcherStateFile);
-        }
+            : ['high effort', 'bypass perm', 'accept edits'],
+          exit_command: exitCmd,
+          kill_grace_sec: 5,
+          timeout_sec: defaultAgentTimeoutSec(),
+          prompt_path: promptFile,
+          buffer_name: bufferName,
+          finalizer_kind: 'reconcile',
+          tmux_session_name: detachedTmux?.sessionName ?? null,
+        });
 
         spawned.push({ name: agentName, sessionId: agentSessionId, taskId, workspace: workspacePath });
       } catch (err: any) {
@@ -2261,31 +2126,64 @@ Returns the final gate result. Use this after all agents report "done" to ship w
 
 server.tool(
   'metrics',
-  `View agent performance history. Tracks duration, error counts, gate passes, and success rates.
-Use this to learn which agents/models perform best for which tasks, and to optimize future assignments.`,
+  `View agent performance and spawn observability.
+Default (no view): per-agent summary + recent records, plus spawn summary and hourly spawn trend.
+With agent_name and no view: that agent's metric history.
+Views:
+- summary: same as default
+- history: individual metric records (last N)
+- spawn_summary: spawn success/fail rates, avg spawn duration, resource usage
+- spawn_history: individual spawn records
+- spawn_trend: hourly time-series of spawn activity over the last N hours
+- model_metrics: performance breakdown by model
+- session_resources: current resource usage for active sessions
+- daemon_summary: spawn count + success rate broken down by transport (tmux-daemon | headless, plus legacy tmux-bash rows)`,
   {
-    agent_name: z.string().optional().describe('Filter by agent name (omit for summary of all agents)'),
-    limit: cNum().optional().describe('Max records to return (default: 50)'),
+    view: z.enum(['summary', 'history', 'spawn_summary', 'spawn_history', 'spawn_trend', 'model_metrics', 'session_resources', 'daemon_summary'])
+      .optional().describe('Which metrics view to return (default: summary)'),
+    agent_name: z.string().optional().describe('Filter by agent name'),
+    agent: z.string().optional().describe('Alias for agent_name'),
+    limit: cNum().optional().describe('Max records for history views (default: 50)'),
+    hours: cNum().optional().describe('Hours for spawn_trend (default: 24)'),
   },
-  async ({ agent_name, limit }) => {
+  async ({ view, agent_name, agent, limit, hours }) => {
     ensureSession();
-    if (agent_name) {
-      const metrics = db.getMetrics(room, agent_name, limit);
-      return {
-        content: [{ type: 'text' as const, text: JSON.stringify({ agent: agent_name, metrics }, null, 2) }],
-      };
+    const name = agent_name ?? agent;
+    const l = limit ?? 50;
+    const h = hours ?? 24;
+    if (!view && name) return reply({ agent: name, metrics: db.getMetrics(room, name, l) });
+
+    switch (view) {
+      case 'history':
+        return reply(db.getMetrics(room, name, l));
+      case 'spawn_summary':
+        return reply(db.getSpawnMetricsSummary(room));
+      case 'spawn_history':
+        return reply(db.getSpawnMetrics(room, name, l));
+      case 'spawn_trend':
+        return reply(db.getSpawnTimingTrend(room, h));
+      case 'model_metrics':
+        return reply(db.getModelMetrics(room));
+      case 'session_resources': {
+        const sessions = db.getSessions(room);
+        return reply(sessions.map((s: any) => ({
+          id: s.id, name: s.name, status: s.status,
+          spawn_timing_seconds: s.spawn_timing_seconds,
+          memory_usage_bytes: s.memory_usage_bytes,
+          cpu_usage_percent: s.cpu_usage_percent,
+          last_heartbeat: s.last_heartbeat,
+        })));
+      }
+      case 'daemon_summary':
+        return reply(db.getDaemonSummary(room));
+      default:
+        return reply({
+          summary: db.getMetricsSummary(room),
+          recent: db.getMetrics(room, undefined, l).slice(0, 10),
+          spawn_metrics: db.getSpawnMetricsSummary(room),
+          spawn_trend: db.getSpawnTimingTrend(room, h),
+        });
     }
-    const summary = db.getMetricsSummary(room);
-    const recent = db.getMetrics(room, undefined, limit);
-    return {
-      content: [{
-        type: 'text' as const,
-        text: JSON.stringify({
-          summary,
-          recent: recent.slice(0, 10),
-        }, null, 2),
-      }],
-    };
   }
 );
 
@@ -2296,7 +2194,7 @@ server.tool(
     agent_name: z.string().describe('Agent name'),
     agent_id: z.string().optional().describe('Agent session ID'),
     model: z.string().optional().describe('Model used for this task (e.g. "opus", "sonnet", "haiku")'),
-    outcome: z.enum(['success', 'partial', 'failed']).describe('How the task went'),
+    outcome: z.enum(['success', 'partial', 'failed', 'unknown']).optional().describe('How the task went (default: success)'),
     task_description: z.string().optional().describe('What the agent was doing'),
     duration_seconds: cNum().optional().describe('How long the task took'),
     gate_passes: cNum().optional().describe('How many gate iterations before passing'),
@@ -2306,12 +2204,13 @@ server.tool(
   },
   async ({ agent_name, agent_id, model, outcome, task_description, duration_seconds, gate_passes, tsc_errors, contract_mismatches, files_changed }) => {
     ensureSession();
+    const finalOutcome = outcome ?? 'success';
     const id = db.recordMetric(room, agent_name, agent_id || null, {
-      model, outcome, task_description, duration_seconds,
+      model, outcome: finalOutcome, task_description, duration_seconds,
       gate_passes, tsc_errors, contract_mismatches, files_changed,
     });
     return {
-      content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, metric_id: id }) }],
+      content: [{ type: 'text' as const, text: JSON.stringify({ ok: true, metric_id: id, agent_name, outcome: finalOutcome }) }],
     };
   }
 );
@@ -2320,10 +2219,10 @@ server.tool(
 //  Lead Watchdog — auto-detects stale agents
 // ═══════════════════════════════════════
 
-let leadWatchdog: ReturnType<typeof setInterval> | null = null;
 const STALE_ALERT_KEY = '__brain_stale_agents__';
 
 function startLeadWatchdog(leadSessionId: string): void {
+  isLead = true;
   if (leadWatchdog) return;
   leadWatchdog = setInterval(() => {
     try {
@@ -2368,9 +2267,9 @@ Modes:
 - if not already in tmux and a visible layout is requested, this tool creates a detached tmux session and returns attachCommand
 
 Supports multi-LLM routing via the model parameter (e.g. "haiku" for cheap tasks, "opus" for complex ones).
-Configurable timeout (default: none for tmux, 30min for headless).
+Configurable timeout (default: BRAIN_DEFAULT_AGENT_TIMEOUT, 1800s) for both tmux and headless agents.
 
-MiniMax/Claude hint: if the user asks for "tmux_wake", "brain_wake", "claude_code_wake", or "claude_session_wake", use this tool.`,
+MiniMax/Claude hint: if the user asks for "brain_wake", "tmux wake", or a new Claude Code session, use this tool.`,
   {
     task: z.string().describe('The full task description for the new session to execute'),
     name: z.string().optional().describe('Name for the new agent session (default: "agent-<timestamp>")'),
@@ -2381,8 +2280,8 @@ MiniMax/Claude hint: if the user asks for "tmux_wake", "brain_wake", "claude_cod
     isolation: z.enum(['shared', 'snapshot']).optional().describe('Run in the shared workspace or an isolated snapshot (default: shared)'),
     model: z.string().optional().describe('Model to use for this agent. For Claude Code: "opus", "sonnet", "haiku", or full model ID. Enables multi-LLM routing — use cheap models for boilerplate, expensive for complex logic.'),
     auto_route: cBool().optional().describe('Auto-select the best model based on task complexity and historical metrics. Ignored if model is explicitly set.'),
-    timeout: cNum().optional().describe('Timeout in seconds. Default: 3600 (1 hour). Set 0 for no timeout.'),
-    cli: z.string().optional().describe('Custom CLI command to spawn instead of "claude" (e.g. "codex", "aider"). The agent will still use brain tools if the CLI supports MCP.'),
+    timeout: cNum().optional().describe('Timeout in seconds. Default: BRAIN_DEFAULT_AGENT_TIMEOUT (1800). Set 0 for no timeout.'),
+    cli: z.string().optional().describe('Custom CLI command to spawn instead of "claude" (e.g. "codex", "aider --yes"). Split on whitespace into argv. The agent will still use brain tools if the CLI supports MCP.'),
   },
   async ({ task, name, layout, files, role, acceptance, isolation, model: modelParam, auto_route, timeout: timeoutSec, cli }) => {
     const sid = ensureSession();
@@ -2425,12 +2324,11 @@ MiniMax/Claude hint: if the user asks for "tmux_wake", "brain_wake", "claude_cod
     );
     db.pulse(agentSessionId, 'queued', 'spawn queued; waiting for first heartbeat');
 
-    // Build env vars for the child (explicit allowlist + brain-mcp coords)
-    const childEnvParts = agentEnvShellPairs({
+    const coordEnv = {
       BRAIN_ROOM: room,
       BRAIN_SESSION_ID: agentSessionId,
       BRAIN_SESSION_NAME: agentName,
-    });
+    };
 
     // Determine CLI type — BRAIN_DEFAULT_CLI lets hermes auto-spawn hermes agents
     const cliBase = cli || process.env.BRAIN_DEFAULT_CLI || 'claude';
@@ -2439,11 +2337,13 @@ MiniMax/Claude hint: if the user asks for "tmux_wake", "brain_wake", "claude_cod
       (cliBase === 'hermes' || cliBase.includes('hermes')) ? 'hermes' :
       (cliBase === 'codex' || cliBase.includes('codex')) ? 'codex' :
       'other';
+    const cliCmd = cliCommand(cliBase);
+    const hermesModelEnv = cliType === 'hermes' && model ? { HERMES_MODEL: model } : {};
 
     db.recordSpawnStarted(
       room, agentName, agentSessionId, task, agentSessionId,
       cliType === 'other' ? 'unknown' : cliType,
-      isHeadless ? 'headless' : (watcherModeFromEnv() === 'daemon' ? 'tmux-daemon' : 'tmux-bash'),
+      isHeadless ? 'headless' : 'tmux-daemon',
     );
 
     // Build model flag per CLI
@@ -2475,50 +2375,25 @@ MiniMax/Claude hint: if the user asks for "tmux_wake", "brain_wake", "claude_cod
       // ══════════════════════════════════════
       if (isHeadless) {
         const logFile = join(tmpDir, 'agent.log');
-        const childEnv = childEnvParts.join(' ');
+        // Secrets reach the child via spawnWithRecovery's env object; only
+        // non-secret coordination vars go on the command line.
+        const envCmd = envPrefix({ ...coordEnv, ...hermesModelEnv });
 
-        // Build the headless command per CLI type
         let headlessCmd: string;
         if (cliType === 'claude') {
           // claude -p (print mode) reads prompt from stdin, avoiding ARG_MAX limits.
-          headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)} -p${modelFlag} --dangerously-skip-permissions < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
+          headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} -p${modelFlag} --dangerously-skip-permissions < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
         } else if (cliType === 'hermes') {
           // hermes chat -q (single query mode) — non-interactive, uses MCP tools, exits when done
           // -Q suppresses TUI, only prints final response
-          const hermesModelEnv = model ? `HERMES_MODEL=${sh(model)}` : '';
-          headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${hermesModelEnv} ${sh(cliBase)} chat -q ${sh(prompt)} -Q > ${sh(logFile)} 2>&1`;
+          headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} chat -q ${sh(prompt)} -Q > ${sh(logFile)} 2>&1`;
         } else if (cliType === 'codex') {
           // codex exec is the supported non-interactive mode; plain `codex` expects an interactive TTY.
-          headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)} exec --full-auto --color never${modelFlag} - < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
+          headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} exec --full-auto --color never${modelFlag} - < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
         } else {
-          // Generic CLI — pass prompt via stdin
-          headlessCmd = `cd ${sh(workspacePath)} && env ${childEnv} cat ${sh(promptFile)} | ${sh(cliBase)} > ${sh(logFile)} 2>&1`;
+          // Generic CLI — prompt on stdin
+          headlessCmd = `cd ${sh(workspacePath)} && ${envCmd}${cliCmd} < ${sh(promptFile)} > ${sh(logFile)} 2>&1`;
         }
-
-        // Wrapper script with timeout and cleanup
-        const watcherFile = join(tmpdir(), `brain-headless-${ts}.sh`);
-        const watcherContent = `#!/bin/bash
-AGENT_ID="${agentSessionId}"
-LOG="${logFile}"
-TIMEOUT=${agentTimeout}
-START_TIME=$(date +%s)
-
-# Run the agent
-${headlessCmd}
-EXIT_CODE=$?
-
-# Cleanup
-rm -f "${promptFile}" "${watcherFile}"
-
-# Exit code 0 = success, agent already posted done via brain_pulse
-# Non-zero = crash, update brain
-if [ $EXIT_CODE -ne 0 ]; then
-  # The agent crashed without reporting — brain_pulse won't have been called
-  # The heartbeat watchdog will catch this and mark it stale
-  echo "Agent exited with code $EXIT_CODE" >> "$LOG"
-fi
-`;
-        writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
 
         // ── Error Recovery Wrapper ─────────────────────────────────────────────
         // Replace: detached:true, stdio:'ignore' — which silently swallows all errors
@@ -2530,11 +2405,8 @@ fi
           agentSessionId,
           agentName,
           task,
-          headlessCmd,
+          withShellTimeout(headlessCmd, agentTimeout, logFile),
           logFile,
-          () => {
-            // onBeforeSpawn callback — nothing extra needed, session already registered
-          },
         );
 
         if (!spawnResult.success) {
@@ -2582,26 +2454,24 @@ fi
       // ══════════════════════════════════════
       //  TMUX MODE — visible split panes
       // ══════════════════════════════════════
-      const childEnv = childEnvParts.join(' ');
-      let tmuxCmd: string;
-        if (cliType === 'claude') {
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)}${modelFlag} --dangerously-skip-permissions`;
-        } else if (cliType === 'hermes') {
-          // Hermes interactive TUI mode — full agent experience in tmux pane
-          const hermesModelEnv = model ? `HERMES_MODEL=${sh(model)}` : '';
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${hermesModelEnv} ${sh(cliBase)}`;
-        } else if (cliType === 'codex') {
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)} --no-alt-screen${modelFlag}`;
-        } else {
-          tmuxCmd = `cd ${sh(workspacePath)} && env ${childEnv} ${sh(cliBase)}`;
-        }
+      let paneCli: string;
+      if (cliType === 'claude') {
+        paneCli = `${cliCmd}${modelFlag} --dangerously-skip-permissions`;
+      } else if (cliType === 'codex') {
+        paneCli = `${cliCmd} --no-alt-screen${modelFlag}`;
+      } else {
+        // Hermes interactive TUI and generic CLIs
+        paneCli = cliCmd;
+      }
+      const launcher = writeLauncher(tmpDir, buildAgentEnv({ ...coordEnv, ...hermesModelEnv }), workspacePath, paneCli);
+      const tmuxCmd = launcherPaneCommand(launcher);
       const bufferName = `brain-${ts}`;
 
       let target: string;
 
       if (detachedTmux) {
-        tmux(['respawn-pane', '-k', '-t', `${detachedTmux.windowTarget}.0`, tmuxCmd]);
-        target = tmux(['display-message', '-p', '-t', `${detachedTmux.windowTarget}.0`, '#{pane_id}']);
+        tmux(['respawn-pane', '-k', '-t', detachedTmux.paneTarget, tmuxCmd]);
+        target = detachedTmux.paneTarget;
       } else if (spawnLayout === 'window') {
         tmux(['new-window', '-n', tmuxName, tmuxCmd]);
         target = tmuxName;
@@ -2639,91 +2509,22 @@ fi
       // CLI-specific exit command and ready detection
       const exitCmd = cliType === 'hermes' ? '/quit' : '/exit';
       registerTmuxSessionRuntime(db, agentSessionId, target);
-      if (watcherModeFromEnv() === 'daemon') {
-        const ready = cliType === 'hermes' ? ['hermes', '>>', '❯'] : ['❯'];
-        const fallback = cliType === 'hermes'
+      enqueueDaemonWatch(db, {
+        pane_id: target,
+        session_id: agentSessionId,
+        ready_strategy: 'wait',
+        ready_markers: cliType === 'hermes' ? ['hermes', '>>', '❯'] : ['❯'],
+        fallback_markers: cliType === 'hermes'
           ? ['tools', 'model', 'ready']
-          : ['high effort', 'bypass perm', 'accept edits'];
-        enqueueDaemonWatch(db, {
-          pane_id: target,
-          session_id: agentSessionId,
-          ready_strategy: 'wait',
-          ready_markers: ready,
-          fallback_markers: fallback,
-          exit_command: exitCmd,
-          kill_grace_sec: 5,
-          timeout_sec: agentTimeout,
-          prompt_path: promptFile,
-          buffer_name: bufferName,
-          finalizer_kind: 'reconcile',
-          tmux_session_name: detachedTmux?.sessionName ?? null,
-        });
-      } else {
-        const readyPatterns = cliType === 'hermes'
-          ? `echo "$CONTENT" | grep -q "hermes\\|>>\\|❯" 2>/dev/null`
-          : `echo "$CONTENT" | LC_ALL=C grep -qF $'\\xe2\\x9d\\xaf' 2>/dev/null`;
-        const fallbackReady = cliType === 'hermes'
-          ? `echo "$CONTENT" | grep -q "tools\\|model\\|ready" 2>/dev/null`
-          : `echo "$CONTENT" | grep -q "high effort\\|bypass perm\\|accept edits" 2>/dev/null`;
-
-        const watcherFile = join(tmpDir, 'watch.sh');
-        const watcherStateFile = join(tmpDir, 'watch.state');
-        const watcherContent = `#!/bin/bash
-TARGET="${target}"
-PROMPT="${promptFile}"
-BUFFER="${bufferName}"
-ABSOLUTE_TIMEOUT=${agentTimeout}
-START_TIME=$(date +%s)
-STATE_FILE="${watcherStateFile}"
-
-check_timeout() {
-  ELAPSED=$(( $(date +%s) - START_TIME ))
-  if [ $ABSOLUTE_TIMEOUT -gt 0 ] && [ $ELAPSED -ge $ABSOLUTE_TIMEOUT ]; then
-    printf '%s\n' "timeout" > "$STATE_FILE"
-    tmux send-keys -t "$TARGET" "${exitCmd}" Enter 2>/dev/null
-    sleep 5
-    tmux kill-pane -t "$TARGET" 2>/dev/null
-    exit 0
-  fi
-}
-
-# Phase 1: Wait for CLI to be READY
-READY=0
-for i in $(seq 1 60); do
-  sleep 2
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || exit 0
-  CONTENT=$(tmux capture-pane -t "$TARGET" -p 2>/dev/null)
-  if ${readyPatterns}; then
-    READY=1; break
-  fi
-  if ${fallbackReady}; then
-    READY=1; break
-  fi
-done
-[ $READY -eq 0 ] && sleep 15
-
-# Phase 2: Paste the prompt
-tmux load-buffer -b "$BUFFER" "$PROMPT"
-tmux paste-buffer -b "$BUFFER" -t "$TARGET"
-sleep 0.5
-tmux send-keys -t "$TARGET" Enter
-tmux delete-buffer -b "$BUFFER" 2>/dev/null
-rm -f "$PROMPT"
-
-# Phase 3: Wait for pane to close on its own (agent exits itself)
-while true; do
-  sleep 5
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || break
-done
-printf '%s\n' "pane_closed" > "$STATE_FILE"
-`;
-        writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
-
-        const watcher = spawn('bash', [watcherFile], { detached: true, stdio: 'ignore' });
-        attachTmuxWatcherFinalizer(db, watcher, agentSessionId, watcherStateFile);
-      }
+          : ['high effort', 'bypass perm', 'accept edits'],
+        exit_command: exitCmd,
+        kill_grace_sec: 5,
+        timeout_sec: agentTimeout,
+        prompt_path: promptFile,
+        buffer_name: bufferName,
+        finalizer_kind: 'reconcile',
+        tmux_session_name: detachedTmux?.sessionName ?? null,
+      });
 
       const layoutDesc: Record<string, string> = {
         vertical: 'stacked top/bottom',
@@ -3105,14 +2906,16 @@ and reports what would be deleted before acting.`,
     const deletedBranches: string[] = [];
     const skippedBranches: string[] = [];
 
-    if (goneBranches.length > 0) {
-      for (const branch of goneBranches) {
-        try {
-          git(['branch', force ? '-D' : '-d', branch], room);
-          deletedBranches.push(branch);
-        } catch (e: any) {
-          skippedBranches.push(`${branch} (${e.message})`);
-        }
+    for (const branch of goneBranches) {
+      if (dryRun) {
+        deletedBranches.push(branch);
+        continue;
+      }
+      try {
+        git(['branch', force ? '-D' : '-d', branch], room);
+        deletedBranches.push(branch);
+      } catch (e: any) {
+        skippedBranches.push(`${branch} (${e.message})`);
       }
     }
 
@@ -3120,24 +2923,23 @@ and reports what would be deleted before acting.`,
     const deletedWorktrees: string[] = [];
     if (delete_worktrees) {
       try {
-        const worktreeList = git(['worktree', 'list', '--porcelain'], room);
-        const lines = worktreeList.split('\n');
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i]?.startsWith('worktree ')) {
-            const path = lines[i].replace('worktree ', '').replace(/^./, '').replace(/.$/, '');
-            // Check if it's stale (path no longer exists)
-            if (!existsSync(path) || !lstatSync(path).isDirectory()) {
-              if (!dryRun) {
-                try {
-                  git(['worktree', 'remove', path], room);
-                  deletedWorktrees.push(path);
-                } catch { /* skip */ }
-              } else {
-                deletedWorktrees.push(path);
-              }
-            }
+        const worktreePaths = git(['worktree', 'list', '--porcelain'], room)
+          .split('\n')
+          .filter(line => line.startsWith('worktree '))
+          .map(line => line.slice('worktree '.length));
+        // The first entry is always the main worktree — never treat it as stale.
+        for (const path of worktreePaths.slice(1)) {
+          if (existsSync(path) && lstatSync(path).isDirectory()) continue;
+          if (dryRun) {
+            deletedWorktrees.push(path);
+            continue;
           }
+          try {
+            git(['worktree', 'remove', '--force', path], room);
+            deletedWorktrees.push(path);
+          } catch { /* skip */ }
         }
+        if (!dryRun && deletedWorktrees.length > 0) gitTry(['worktree', 'prune'], room);
       } catch { /* git worktree list may fail if none exist */ }
     }
 
@@ -3154,7 +2956,7 @@ and reports what would be deleted before acting.`,
           errors: errors.length > 0 ? errors : undefined,
           summary: [
             results.join(', '),
-            deletedBranches.length > 0 ? `${prefix} branches: ${deletedBranches.join(', ')}` : 'No gone branches found',
+            deletedBranches.length > 0 ? `${prefix} branches: ${deletedBranches.join(', ')}` : (goneBranches.length > 0 ? 'No branches deleted' : 'No gone branches found'),
             deletedWorktrees.length > 0 ? `${prefix} worktrees: ${deletedWorktrees.join(', ')}` : '',
           ].filter(Boolean).join('\n'),
         }, null, 2),
@@ -3217,7 +3019,6 @@ Use the notify parameter to DM agents responsible for files with findings.`,
     dry_run: cBool().optional().describe('Show what would be scanned without scanning (default: false).'),
   },
   async ({ files, severity: minSeverity, notify: shouldNotify, dry_run: isDryRun }) => {
-    ensureSession();
     const sid = ensureSession();
 
     // Get files to scan
@@ -3245,11 +3046,13 @@ Use the notify parameter to DM agents responsible for files with findings.`,
       message: string;
       line_content: string;
       agent?: string;
+      agent_id?: string;
     }> = [];
 
     const SEVERITY_ORDER = ['critical', 'high', 'medium'];
     const minSev = minSeverity === 'all' ? 'medium' : (minSeverity || 'high');
     const minSevIdx = SEVERITY_ORDER.indexOf(minSev);
+    const roomClaims = db.getClaims(room);
 
     for (const filePath of targetFiles) {
       if (isDryRun) {
@@ -3270,23 +3073,23 @@ Use the notify parameter to DM agents responsible for files with findings.`,
       for (let i = 0; i < lines.length; i++) {
         const line = lines[i];
         for (const { pattern, category, severity, msg } of SECURITY_PATTERNS) {
-          if (pattern.test(line)) {
-            const sevIdx = SEVERITY_ORDER.indexOf(severity);
-            if (sevIdx >= minSevIdx) {
-              // Look up who claimed this file
-              const claims = db.getClaims(room);
-              const claim = claims.find(c => c.resource === filePath || filePath.startsWith(c.resource));
-              results.push({
-                file: filePath,
-                line: i + 1,
-                severity,
-                category,
-                message: msg,
-                line_content: line.trim().substring(0, 200),
-                agent: claim?.owner_name,
-              });
-            }
-          }
+          const match = pattern.exec(line);
+          if (!match) continue;
+          if (SEVERITY_ORDER.indexOf(severity) > minSevIdx) continue;
+          const claim = roomClaims.find(c => c.resource === filePath || filePath.startsWith(c.resource));
+          results.push({
+            file: filePath,
+            line: i + 1,
+            severity,
+            category,
+            message: msg,
+            // Never echo secrets back: credential rules show only a 4-char prefix.
+            line_content: severity === 'critical'
+              ? `${match[0].slice(0, 4)}…`
+              : line.trim().substring(0, 200),
+            agent: claim?.owner_name,
+            agent_id: claim?.owner_id,
+          });
         }
       }
     }
@@ -3295,15 +3098,17 @@ Use the notify parameter to DM agents responsible for files with findings.`,
     if (shouldNotify !== false && !isDryRun && results.length > 0) {
       const byAgent = new Map<string, typeof results>();
       for (const r of results) {
-        if (r.agent) {
-          const list = byAgent.get(r.agent) || [];
+        if (r.agent_id) {
+          const list = byAgent.get(r.agent_id) || [];
           list.push(r);
-          byAgent.set(r.agent, list);
+          byAgent.set(r.agent_id, list);
         }
       }
-      for (const [agent, findings] of byAgent) {
-        const summary = findings.map(f => `[${f.severity.toUpperCase()}] ${f.file}:${f.line} — ${f.message}`).join('\n');
-        db.sendDM(sid, sessionName, agent, `Security findings in files you modified:\n\n${summary}`);
+      for (const [agentId, findings] of byAgent) {
+        const summary = findings
+          .map(f => `[${f.severity.toUpperCase()}] ${f.file}:${f.line} ${f.category} — ${f.message}${f.severity === 'critical' ? ` (${f.line_content})` : ''}`)
+          .join('\n');
+        db.sendDM(sid, sessionName, agentId, `Security findings in files you modified:\n\n${summary}`);
       }
     }
 
@@ -3496,6 +3301,16 @@ async function main() {
 
   // Start HTTP server if BRAIN_HTTP_PORT is set (runs alongside stdio)
   const httpPort = process.env.BRAIN_HTTP_PORT ? parseInt(process.env.BRAIN_HTTP_PORT, 10) : null;
+
+  // Exit when the MCP client goes away so stdio servers don't pile up as orphans.
+  // With an HTTP listener configured the process keeps serving HTTP instead.
+  if (!httpPort) {
+    const onClientGone = () => shutdown(0);
+    process.stdin.once('end', onClientGone);
+    process.stdin.once('close', onClientGone);
+    server.server.onclose = onClientGone;
+  }
+
   if (httpPort) {
     const { startHttpServer } = await import('./http.js');
     const httpHost = process.env.BRAIN_HTTP_HOST || '127.0.0.1';

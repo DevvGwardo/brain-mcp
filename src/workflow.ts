@@ -415,7 +415,7 @@ export function compileWorkflow(goal: string, options: WorkflowCompileOptions = 
         'verification-owner',
         'quality',
         `Add or update verification coverage for: ${trimmedGoal}. Prefer focused tests around the new workflow behavior and verify the exposed tool responses stay readable.`,
-        uniqueFiles(['src/renderer.test.ts', 'src/test-harness.ts', 'test-e2e.mjs'], options.focus_files),
+        uniqueFiles(['src/renderer.test.ts', 'src/test-harness.ts', 'test/test-e2e.mjs'], options.focus_files),
         [
           'There is at least one automated or scriptable verification path.',
           'The final workflow can be exercised without hidden manual steps.',

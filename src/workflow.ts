@@ -134,7 +134,7 @@ const DOMAIN_BLUEPRINTS: DomainBlueprint[] = [
     key: 'memory',
     role: 'memory-runtime',
     keywords: ['memory', 'sqlite', 'db', 'database', 'embedding', 'context', 'checkpoint', 'ledger'],
-    files: ['src/db.ts', 'src/embeddings.ts', 'hermes-context/', 'hermes/db.py'],
+    files: ['src/db.ts', 'src/embeddings.ts', 'hermes/db.py'],
     implementationTask: (goal, kind) =>
       kind === 'bugfix'
         ? `Fix the persistence/memory path involved in: ${goal}. Preserve existing DB semantics and migration safety.`

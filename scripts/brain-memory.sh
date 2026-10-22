@@ -1,8 +1,19 @@
 #!/bin/bash
 # brain-memory.sh — GSD-inspired memory bank for brain-mcp
 # Usage: source this in your orchestrator workflow
+#
+# Note: no `set -euo pipefail` here — this file is sourced, and changing the
+# caller's shell options (e.g. exiting an interactive shell on a failed grep)
+# is not something a helper library should do.
 
-set -euo pipefail
+# In-place sed that works with both BSD (macOS) and GNU sed.
+_brain_sed_i() {
+  if sed --version >/dev/null 2>&1; then
+    sed -i "$@"
+  else
+    sed -i '' "$@"
+  fi
+}
 
 BRAIN_STATE="${BRAIN_STATE:-$HOME/.hermes/.brain/STATE.md}"
 BRAIN_DIR="$(dirname "$BRAIN_STATE")"
@@ -115,9 +126,9 @@ brain-update-phase() {
   timestamp=$(date '+%Y-%m-%d %H:%M')
 
   # Update phase
-  sed -i '' "s/^Phase:.\*/Phase: $phase/" "$BRAIN_STATE"
+  _brain_sed_i "s/^Phase:.*/Phase: $phase/" "$BRAIN_STATE"
   # Update timestamp
-  sed -i '' "/^Updated:.\*/s/Updated:.\*/Updated: $timestamp/" "$BRAIN_STATE"
+  _brain_sed_i "/^Updated:.*/s/Updated:.*/Updated: $timestamp/" "$BRAIN_STATE"
 }
 
 brain-record-done() {
@@ -126,25 +137,25 @@ brain-record-done() {
   local summary="$3"
 
   # Append to "What Was Done"
-  sed -i '' "/### What Was Done/a\\
+  _brain_sed_i "/### What Was Done/a\\
 - Wave $wave [$agent]: $summary" "$BRAIN_STATE"
 }
 
 brain-record-decision() {
   local decision="$1"
-  sed -i '' "/### Active Decisions/a\\
+  _brain_sed_i "/### Active Decisions/a\\
 - $(date '+%Y-%m-%d %H:%M'): $decision" "$BRAIN_STATE"
 }
 
 brain-add-blocker() {
   local blocker="$1"
-  sed -i '' "/### Blockers/a\\
+  _brain_sed_i "/### Blockers/a\\
 - $(date '+%Y-%m-%d %H:%M'): $blocker" "$BRAIN_STATE"
 }
 
 brain-clear-blocker() {
   local pattern="$1"
-  sed -i '' "/### Blockers/,\/---/s/-.\{$pattern\}.*/(cleared)/" "$BRAIN_STATE"
+  _brain_sed_i "/### Blockers/,\/---/s/-.\{$pattern\}.*/(cleared)/" "$BRAIN_STATE"
 }
 
 brain-set-agent() {
@@ -154,7 +165,7 @@ brain-set-agent() {
 
   # Check if agent exists
   if grep -q "### $name" "$BRAIN_STATE" 2>/dev/null; then
-    sed -i '' "/### $name/,/### /c\\
+    _brain_sed_i "/### $name/,/### /c\\
 ### $name\\
 Role: $role\\
 Status: working\\
@@ -165,7 +176,7 @@ Result: (pending)
 ### END" "$BRAIN_STATE"
   else
     # Append new agent
-    sed -i '' "/## Agent Context/a\\
+    _brain_sed_i "/## Agent Context/a\\
 \\
 ### $name\\
 Role: $role\\
@@ -181,8 +192,8 @@ brain-complete-agent() {
   local name="$1"
   local result="${2:-completed}"
 
-  sed -i '' "/### $name/,/Result:/s/Result:.\*/Result: $result/" "$BRAIN_STATE"
-  sed -i '' "/### $name/,/Status:.\*/s/Status:.\*/Status: complete/" "$BRAIN_STATE"
+  _brain_sed_i "/### $name/,/Result:/s/Result:.*/Result: $result/" "$BRAIN_STATE"
+  _brain_sed_i "/### $name/,/Status:.*/s/Status:.*/Status: complete/" "$BRAIN_STATE"
 }
 
 brain-claim-file() {
@@ -190,17 +201,17 @@ brain-claim-file() {
   local agent="$2"
 
   # Remove existing entry for this file if any
-  sed -i '' "\|$file|d" "$BRAIN_STATE"
+  _brain_sed_i "\|$file|d" "$BRAIN_STATE"
 
   # Add new entry
-  sed -i '' "/## Files Under Work/a\\
+  _brain_sed_i "/## Files Under Work/a\\
 | $file | $agent | in-progress |" "$BRAIN_STATE"
 }
 
 brain-release-file() {
   local file="$1"
 
-  sed -i '' "s/| $file |.\+| in-progress |/| $file | (released) | complete |/" "$BRAIN_STATE"
+  _brain_sed_i "s/| $file |.\+| in-progress |/| $file | (released) | complete |/" "$BRAIN_STATE"
 }
 
 brain-log-wave() {
@@ -208,7 +219,7 @@ brain-log-wave() {
   local agents="$2"
   local topic="$3"
 
-  sed -i '' "/## Session Log/a\\
+  _brain_sed_i "/## Session Log/a\\
 \\
 ### Wave $wave — $(date '+%Y-%m-%d %H:%M')\\
 - Dispatched: $agents\\
@@ -217,7 +228,7 @@ brain-log-wave() {
 
 brain-set-status() {
   local status="$1"
-  sed -i '' "s/^Status:.\*/Status: $status/" "$BRAIN_STATE"
+  _brain_sed_i "s/^Status:.*/Status: $status/" "$BRAIN_STATE"
 }
 
 # ─── Dump ───────────────────────────────────────────────────────────────────

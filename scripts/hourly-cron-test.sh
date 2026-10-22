@@ -9,10 +9,15 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 ROOT_DIR="$(dirname "$SCRIPT_DIR")"
 LOG_DIR="$ROOT_DIR/.cron-logs"
 REPORT_FILE="$LOG_DIR/latest-report.txt"
-TEST_DB="$LOG_DIR/test-$(date +%s).db"
 SCENARIO_LOG="$LOG_DIR/scenarios.log"
 
 mkdir -p "$LOG_DIR"
+
+# Scenario scripts and the throwaway test DB live in a private temp dir
+# (never the real ~/.claude/brain/brain.db); removed on exit.
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/brain-cron.XXXXXX")"
+TEST_DB="$TMP_DIR/test.db"
+trap 'rm -rf "$TMP_DIR"' EXIT
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$REPORT_FILE"
@@ -29,11 +34,9 @@ cd "$ROOT_DIR"
 log "Rebuilding native modules for Node.js $(node --version)..."
 npm rebuild better-sqlite3 >> "$REPORT_FILE" 2>&1 || true
 
-# Ensure built
-if [ ! -d "dist" ]; then
-    log "Building brain-mcp..."
-    npm run build >> "$REPORT_FILE" 2>&1
-fi
+# Always rebuild so scenarios exercise the current source, not a stale dist/
+log "Building brain-mcp..."
+npm run build >> "$REPORT_FILE" 2>&1
 
 PASS=0
 FAIL=0
@@ -142,7 +145,7 @@ SCRIPTEOF
 
 # ── Scenario 1: MCP server starts and responds to initialize ──
 run_scenario "MCP server starts and lists tools" '
-    TMPF=/tmp/brain-cron-s1.js
+    TMPF=$TMP_DIR/brain-cron-s1.js
     cat > "$TMPF" << '"'"'JSEOF'"'"'
 const { spawn } = require("child_process");
 const p = spawn("node", ["dist/index.js"], {
@@ -167,7 +170,7 @@ JSEOF
 '
 
 # ── Scenario 2: All brain tools are registered ──
-cat > /tmp/brain-cron-s2.js << 'JSEOF'
+cat > $TMP_DIR/brain-cron-s2.js << 'JSEOF'
 const { spawn } = require("child_process");
 const p = spawn("node", ["dist/index.js"], {
     env: { ...process.env, BRAIN_DB_PATH: process.env.BRAIN_TEST_DB },
@@ -215,11 +218,11 @@ setTimeout(() => { p.kill(); process.exit(1); }, 12000);
 JSEOF
 
 run_scenario "All 14+ brain tools registered in MCP manifest" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s2.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s2.js
 '
 
 # ── Scenario 3: register and status ──
-write_mcp_script /tmp/brain-cron-s3.js '
+write_mcp_script $TMP_DIR/brain-cron-s3.js '
         const reg = await send("tools/call", { name: "register", arguments: { name: "cron-test-agent" } });
         const status = await send("tools/call", { name: "status", arguments: {} });
         p.kill();
@@ -230,11 +233,11 @@ write_mcp_script /tmp/brain-cron-s3.js '
 '
 
 run_scenario "register + status round-trip" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s3.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s3.js
 '
 
 # ── Scenario 4: set + get ──
-write_mcp_script /tmp/brain-cron-s4.js '
+write_mcp_script $TMP_DIR/brain-cron-s4.js '
         await send("tools/call", { name: "register", arguments: { name: "writer" } });
         await sleep(100);
         await send("tools/call", { name: "set", arguments: { key: "test-key", value: "test-value-123" } });
@@ -246,11 +249,11 @@ write_mcp_script /tmp/brain-cron-s4.js '
 '
 
 run_scenario "set + get shared state" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s4.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s4.js
 '
 
 # ── Scenario 5: Claims (lock/unlock) ──
-write_mcp_script /tmp/brain-cron-s5.js '
+write_mcp_script $TMP_DIR/brain-cron-s5.js '
         await send("tools/call", { name: "register", arguments: { name: "locker" } });
         await sleep(100);
         const claim = await send("tools/call", { name: "claim", arguments: { resource: "src/test-file.ts" } });
@@ -263,11 +266,11 @@ write_mcp_script /tmp/brain-cron-s5.js '
 '
 
 run_scenario "claim + release lock mechanism" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s5.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s5.js
 '
 
 # ── Scenario 6: Contracts (set + get + check) ──
-write_mcp_script /tmp/brain-cron-s6.js '
+write_mcp_script $TMP_DIR/brain-cron-s6.js '
         await send("tools/call", { name: "register", arguments: { name: "contractor" } });
         await sleep(100);
         const sig = JSON.stringify({ params: ["x: number"], returns: "number" });
@@ -284,11 +287,11 @@ write_mcp_script /tmp/brain-cron-s6.js '
 '
 
 run_scenario "contract_set + get + check round-trip" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s6.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s6.js
 '
 
 # ── Scenario 7: Atomic counters ──
-write_mcp_script /tmp/brain-cron-s7.js '
+write_mcp_script $TMP_DIR/brain-cron-s7.js '
         await send("tools/call", { name: "register", arguments: { name: "counter-test" } });
         await sleep(100);
         await send("tools/call", { name: "incr", arguments: { key: "test-counter", delta: 5 } });
@@ -300,11 +303,11 @@ write_mcp_script /tmp/brain-cron-s7.js '
 '
 
 run_scenario "incr + counter atomic counters" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s7.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s7.js
 '
 
 # ── Scenario 8: Messages (post + read) ──
-write_mcp_script /tmp/brain-cron-s8.js '
+write_mcp_script $TMP_DIR/brain-cron-s8.js '
         await send("tools/call", { name: "register", arguments: { name: "messenger" } });
         await sleep(100);
         await send("tools/call", { name: "post", arguments: { content: "cron hello", channel: "general" } });
@@ -316,11 +319,11 @@ write_mcp_script /tmp/brain-cron-s8.js '
 '
 
 run_scenario "post + read channel messaging" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s8.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s8.js
 '
 
 # ── Scenario 9: Barrier / wait_until ──
-write_mcp_script /tmp/brain-cron-s9.js '
+write_mcp_script $TMP_DIR/brain-cron-s9.js '
         await send("tools/call", { name: "register", arguments: { name: "barrier-tester" } });
         await sleep(100);
         const w1 = await send("tools/call", { name: "wait_until", arguments: { key: "cron-barrier", threshold: 1 } });
@@ -331,11 +334,11 @@ write_mcp_script /tmp/brain-cron-s9.js '
 '
 
 run_scenario "wait_until barrier primitive" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s9.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s9.js
 '
 
 # ── Scenario 10: Memory (remember + recall) ──
-write_mcp_script /tmp/brain-cron-s10.js '
+write_mcp_script $TMP_DIR/brain-cron-s10.js '
         await send("tools/call", { name: "register", arguments: { name: "memo-agent" } });
         await sleep(100);
         await send("tools/call", { name: "remember", arguments: {
@@ -350,11 +353,11 @@ write_mcp_script /tmp/brain-cron-s10.js '
 '
 
 run_scenario "remember + recall persistent memory" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s10.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s10.js
 '
 
 # ── Scenario 11: Metrics recording ──
-write_mcp_script /tmp/brain-cron-s11.js '
+write_mcp_script $TMP_DIR/brain-cron-s11.js '
         await send("tools/call", { name: "register", arguments: { name: "metrics-test" } });
         await sleep(100);
         await send("tools/call", { name: "metric_record", arguments: {
@@ -369,7 +372,7 @@ write_mcp_script /tmp/brain-cron-s11.js '
 '
 
 run_scenario "metric_record + metrics round-trip" '
-    BRAIN_TEST_DB="'"$TEST_DB"'" node /tmp/brain-cron-s11.js
+    BRAIN_TEST_DB="'"$TEST_DB"'" node $TMP_DIR/brain-cron-s11.js
 '
 
 # ── Scenario 12: TypeScript build passes ──
@@ -379,7 +382,7 @@ run_scenario "tsc --noEmit clean build" '
 
 # ── Scenario 13: pi-core-agent in-process agent runs ──
 run_scenario "pi-core-agent in-process agent fires up" '
-    TMPF=/tmp/brain-cron-s13.mjs
+    TMPF=$TMP_DIR/brain-cron-s13.mjs
     ROOT='"$ROOT_DIR"'
     cat > "$TMPF" << JSEOF
 import { runPiCoreAgent } from "${ROOT}/dist/pi-core-agent.js";

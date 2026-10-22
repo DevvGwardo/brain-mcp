@@ -336,6 +336,20 @@ export interface Checkpoint {
   created_at: string;
 }
 
+// Bump when migrate() changes the schema. Stored in PRAGMA user_version;
+// hermes/db.py mirrors this schema and should agree on the number.
+export const SCHEMA_VERSION = 1;
+
+function isPidConfirmedDead(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (err: any) {
+    return err?.code === 'ESRCH';
+  }
+}
+
 export class BrainDB {
   private db: Database.Database;
   public readonly events = new EventEmitter();
@@ -360,16 +374,20 @@ export class BrainDB {
     mkdirSync(dirname(resolvedPath), { recursive: true });
     this.db = new Database(resolvedPath);
 
+    // busy_timeout first so the WAL switch and migrations wait on other writers.
+    this.db.pragma('busy_timeout = 5000');
     // WAL mode: concurrent readers don't block writers, writers don't block readers.
     // Critical for multi-agent use where many agents query simultaneously.
     this.db.pragma('journal_mode = WAL');
-    this.db.pragma('busy_timeout = 5000');
     // NORMAL sync is safe with WAL — skips one fsync per write, ~2-3x faster.
     this.db.pragma('synchronous = NORMAL');
     // shared memory for WAL reduces lock contention between connections.
     this.db.pragma('read_uncommitted = 1');
 
     this.migrate();
+    if (this.schemaVersion() < SCHEMA_VERSION) {
+      this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
+    }
 
     // ── Pre-warm critical hot-path statements ──────────────────────────────────
     // heartbeat / pulse — called every ~30s per agent session
@@ -378,8 +396,6 @@ export class BrainDB {
     this._cacheStmt("SELECT * FROM sessions WHERE id = ?");
     // messages — per post and read
     this._cacheStmt('SELECT * FROM messages WHERE channel = ? AND room = ? AND id > ? ORDER BY id ASC LIMIT ?');
-    // claims — prune and query
-    this._cacheStmt('DELETE FROM claims WHERE (expires_at IS NOT NULL AND datetime(expires_at) <= datetime(\'now\')) OR owner_id NOT IN (SELECT id FROM sessions WHERE last_heartbeat > datetime(\'now\', \'-90 seconds\'))');
     this._cacheStmt(
       "DELETE FROM sessions WHERE status IN ('done', 'failed') AND last_heartbeat < datetime('now', '-5 minutes')"
     );
@@ -389,6 +405,10 @@ export class BrainDB {
     // sessions health (most expensive — pre-warm the complex view)
     this._cacheStmt(`SELECT *, CAST((julianday('now') - julianday(last_heartbeat)) * 86400 AS INTEGER) AS heartbeat_age_seconds FROM sessions ORDER BY created_at`);
     this._cacheStmt('SELECT resource, owner_id FROM claims');
+  }
+
+  schemaVersion(): number {
+    return Number(this.db.pragma('user_version', { simple: true })) || 0;
   }
 
   private migrate(): void {
@@ -1131,17 +1151,26 @@ export class BrainDB {
 
   // ── Resource Claims (Mutex) ──
 
+  // Claims expire by their own TTL, when the owner session is gone or
+  // terminal, or when a heartbeat-stale owner's pid is confirmed dead. A
+  // stale heartbeat alone (e.g. a long build) does not drop the lock.
   private pruneClaims(): void {
-    this.db.prepare(
+    this._cacheStmt(
       `DELETE FROM claims
        WHERE
          (expires_at IS NOT NULL AND datetime(expires_at) <= datetime('now'))
-         OR owner_id NOT IN (
-           SELECT id
-           FROM sessions
-           WHERE last_heartbeat > datetime('now', '-90 seconds')
-         )`
+         OR owner_id NOT IN (SELECT id FROM sessions WHERE status NOT IN ('done', 'failed'))`
     ).run();
+    const stale = this._cacheStmt(
+      `SELECT DISTINCT s.id, s.pid
+       FROM claims c JOIN sessions s ON s.id = c.owner_id
+       WHERE s.pid IS NOT NULL AND s.last_heartbeat <= datetime('now', '-90 seconds')`
+    ).all() as Array<{ id: string; pid: number }>;
+    for (const owner of stale) {
+      if (isPidConfirmedDead(owner.pid)) {
+        this._cacheStmt('DELETE FROM claims WHERE owner_id = ?').run(owner.id);
+      }
+    }
   }
 
   claim(

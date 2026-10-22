@@ -13,13 +13,11 @@
 import { BrainDB, type AgentFailureDeathType } from './db.js';
 import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readdirSync, rmSync, unlinkSync, statSync } from 'node:fs';
-import { join } from 'node:path';
-import { tmpdir } from 'node:os';
 import {
   buildRecoveryContext,
+  cleanupSpawnTempFiles,
+  DEFAULT_TEMP_FILE_PATTERNS,
   formatRecoveryReport,
-  freshestMtime,
   markGhostSession,
   type RecoveryContext,
 } from './spawn-recovery.js';
@@ -30,7 +28,6 @@ import {
   BACKOFF_MAX_SEC,
   ESCALATION_THRESHOLD,
   MAX_RESPAWN_ATTEMPTS,
-  SPAWN_TMP_PREFIX,
 } from './constants.js';
 
 const dbPath = process.env.BRAIN_DB_PATH || `${process.env.HOME}/.claude/brain/brain.db`;
@@ -42,16 +39,6 @@ const watchdogLog = createServerLogger({ component: 'watchdog', room });
 const SPAWN_FAILURE_THRESHOLD_SEC = 30;  // Agent died within 30s of creation → spawn failure
 const CRASH_THRESHOLD_SEC = 120;          // Agent died within 120s → crash (not spawn failure)
 const VERY_STALE_THRESHOLD_SEC = 300;     // 5 minutes — prune territory
-const TEMP_FILE_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
-const TEMP_FILE_PATTERNS = [
-  SPAWN_TMP_PREFIX,
-  'brain-prompt-',
-  'brain-swarm-',
-  'brain-watch-',
-  'brain-exit-',
-  'brain-pid-',
-  'brain-agent-',
-];
 
 // In-memory tracking (survives across watchdog cycles)
 interface AgentFailureRecord {
@@ -71,37 +58,12 @@ function log(msg: string) {
 // ── Temp file cleanup ─────────────────────────────────────────────────────────
 
 /**
- * Remove stale brain-mcp temp files older than TEMP_FILE_MAX_AGE_MS.
- * Called periodically by the watchdog to sweep up after crashed/killed processes.
+ * Remove stale brain-mcp temp files older than an hour. Spawn dirs count
+ * their freshest child and stay put while their pid file points at a live
+ * process (see cleanupSpawnTempFiles).
  */
 function cleanupStaleTempFiles(): number {
-  let removed = 0;
-  const now = Date.now();
-  try {
-    const files = readdirSync(tmpdir());
-    for (const file of files) {
-      if (!TEMP_FILE_PATTERNS.some(p => file.startsWith(p))) continue;
-      const filePath = join(tmpdir(), file);
-      try {
-        const stat = statSync(filePath);
-        // For SPAWN_TMP_PREFIX dirs, use the freshest mtime among children
-        // (long-running agents update logs but not the dir mtime).
-        const mtimeMs =
-          stat.isDirectory() && file.startsWith(SPAWN_TMP_PREFIX)
-            ? freshestMtime(filePath, stat.mtimeMs)
-            : stat.mtimeMs;
-        if (now - mtimeMs > TEMP_FILE_MAX_AGE_MS) {
-          if (stat.isDirectory()) {
-            rmSync(filePath, { recursive: true, force: true });
-          } else {
-            unlinkSync(filePath);
-          }
-          removed++;
-        }
-      } catch { /* skip inaccessible files */ }
-    }
-  } catch { /* tmpdir may not exist in some envs */ }
-  return removed;
+  return cleanupSpawnTempFiles(DEFAULT_TEMP_FILE_PATTERNS);
 }
 
 

@@ -50,11 +50,10 @@ import type { ThinkingLevel } from '@mariozechner/pi-agent-core';
 import type { ThinkingBudgets } from '@mariozechner/pi-ai';
 import { BrainDB, type SessionStatus } from './db.js';
 import { runGateAndNotify, type GateResult } from './gate.js';
-import { resolvePiModelSpec } from './model-resolution.js';
-import { runPiCoreAgent } from './pi-core-agent.js';
+import { loadPiCatalog, resolvePiModelSpec } from './model-resolution.js';
+import { ensurePiCoreDeps, runPiCoreAgent } from './pi-core-agent.js';
 import { registerTmuxSessionRuntime, sh, tmux, tmuxTry } from './tmux-runtime.js';
-import { enqueueDaemonWatch, watcherModeFromEnv } from './agent-watcher.js';
-import { attachTmuxWatcherFinalizer } from './watcher-finalizer.js';
+import { enqueueDaemonWatch } from './agent-watcher.js';
 
 // ── ANSI helpers ──
 
@@ -304,7 +303,7 @@ function spawnAgent(
   db.recordSpawnStarted(
     config.cwd, agentName, agentSessionId, agentTask, agentSessionId,
     config.mode === 'pi' ? 'pi' : config.mode === 'py' ? 'py' : 'claude',
-    watcherModeFromEnv() === 'daemon' ? 'tmux-daemon' : 'tmux-bash',
+    'tmux-daemon',
   );
 
   // Build env vars (shared between all modes) — explicit allowlist + brain-mcp coords.
@@ -390,44 +389,16 @@ function spawnAgent(
     applyLayout(paneId, agentIndex);
 
     registerTmuxSessionRuntime(db, agentSessionId, paneId);
-    if (watcherModeFromEnv() === 'daemon') {
-      enqueueDaemonWatch(db, {
-        pane_id: paneId,
-        session_id: agentSessionId,
-        ready_strategy: 'skip',
-        exit_command: 'C-c',
-        kill_grace_sec: 2,
-        timeout_sec: config.timeout,
-        cleanup_paths: [systemFile],
-        finalizer_kind: 'reconcile',
-      });
-    } else {
-      // Simple timeout watcher (records exit code on agent exit)
-      const watcherFile = join(tmpDir, 'watch.sh');
-      const watcherStateFile = join(tmpDir, 'watch.state');
-      const watcherContent = `#!/bin/bash
-TARGET="${paneId}"
-ABSOLUTE_TIMEOUT=${config.timeout}
-START_TIME=$(date +%s)
-STATE_FILE="${watcherStateFile}"
-while true; do
-  sleep 5
-  ELAPSED=$(( $(date +%s) - START_TIME ))
-  if [ $ELAPSED -ge $ABSOLUTE_TIMEOUT ]; then
-    printf '%s\n' "timeout" > "$STATE_FILE"
-    tmux send-keys -t "$TARGET" C-c 2>/dev/null
-    sleep 2
-    tmux kill-pane -t "$TARGET" 2>/dev/null
-    exit 0
-  fi
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || break
-done
-printf '%s\n' "pane_closed" > "$STATE_FILE"
-`;
-      writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
-      const watcher = spawnProcess('bash', [watcherFile], { detached: true, stdio: 'ignore' });
-      attachTmuxWatcherFinalizer(db, watcher, agentSessionId, watcherStateFile);
-    }
+    enqueueDaemonWatch(db, {
+      pane_id: paneId,
+      session_id: agentSessionId,
+      ready_strategy: 'skip',
+      exit_command: 'C-c',
+      kill_grace_sec: 2,
+      timeout_sec: config.timeout,
+      cleanup_paths: [systemFile],
+      finalizer_kind: 'reconcile',
+    });
 
   } else if (config.mode === 'py') {
     // ── Python agent mode ──
@@ -455,44 +426,15 @@ printf '%s\n' "pane_closed" > "$STATE_FILE"
     applyLayout(paneId, agentIndex);
 
     registerTmuxSessionRuntime(db, agentSessionId, paneId);
-    if (watcherModeFromEnv() === 'daemon') {
-      enqueueDaemonWatch(db, {
-        pane_id: paneId,
-        session_id: agentSessionId,
-        ready_strategy: 'skip',
-        exit_command: 'C-c',
-        kill_grace_sec: 2,
-        timeout_sec: config.timeout,
-        finalizer_kind: 'reconcile',
-      });
-    } else {
-      // Simple timeout watcher (records exit code on agent exit)
-      const tmpDir = mkdtempSync(join(tmpdir(), SPAWN_TMP_PREFIX));
-      const watcherFile = join(tmpDir, 'watch.sh');
-      const watcherStateFile = join(tmpDir, 'watch.state');
-      const watcherContent = `#!/bin/bash
-TARGET="${paneId}"
-ABSOLUTE_TIMEOUT=${config.timeout}
-START_TIME=$(date +%s)
-STATE_FILE="${watcherStateFile}"
-while true; do
-  sleep 5
-  ELAPSED=$(( $(date +%s) - START_TIME ))
-  if [ $ELAPSED -ge $ABSOLUTE_TIMEOUT ]; then
-    printf '%s\n' "timeout" > "$STATE_FILE"
-    tmux send-keys -t "$TARGET" C-c 2>/dev/null
-    sleep 2
-    tmux kill-pane -t "$TARGET" 2>/dev/null
-    exit 0
-  fi
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || break
-done
-printf '%s\n' "pane_closed" > "$STATE_FILE"
-`;
-      writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
-      const watcher = spawnProcess('bash', [watcherFile], { detached: true, stdio: 'ignore' });
-      attachTmuxWatcherFinalizer(db, watcher, agentSessionId, watcherStateFile);
-    }
+    enqueueDaemonWatch(db, {
+      pane_id: paneId,
+      session_id: agentSessionId,
+      ready_strategy: 'skip',
+      exit_command: 'C-c',
+      kill_grace_sec: 2,
+      timeout_sec: config.timeout,
+      finalizer_kind: 'reconcile',
+    });
 
   } else {
     // ── Claude Code mode (original) ──
@@ -563,76 +505,19 @@ printf '%s\n' "pane_closed" > "$STATE_FILE"
     applyLayout(paneId, agentIndex);
 
     registerTmuxSessionRuntime(db, agentSessionId, paneId);
-    if (watcherModeFromEnv() === 'daemon') {
-      enqueueDaemonWatch(db, {
-        pane_id: paneId,
-        session_id: agentSessionId,
-        ready_strategy: 'wait',
-        ready_markers: ['❯'],
-        fallback_markers: ['high effort', 'bypass perm', 'accept edits'],
-        exit_command: '/exit',
-        kill_grace_sec: 5,
-        timeout_sec: config.timeout,
-        prompt_path: promptFile,
-        buffer_name: bufferName,
-        finalizer_kind: 'reconcile',
-      });
-    } else {
-      // Watcher: wait for ready, paste prompt, wait for exit or timeout
-      const watcherFile = join(tmpDir, 'watch.sh');
-      const watcherStateFile = join(tmpDir, 'watch.state');
-      const watcherContent = `#!/bin/bash
-TARGET="${paneId}"
-PROMPT="${promptFile}"
-BUFFER="${bufferName}"
-ABSOLUTE_TIMEOUT=${config.timeout}
-START_TIME=$(date +%s)
-STATE_FILE="${watcherStateFile}"
-
-check_timeout() {
-  ELAPSED=$(( $(date +%s) - START_TIME ))
-  if [ $ELAPSED -ge $ABSOLUTE_TIMEOUT ]; then
-    printf '%s\n' "timeout" > "$STATE_FILE"
-    tmux send-keys -t "$TARGET" "/exit" Enter 2>/dev/null
-    sleep 5
-    tmux kill-pane -t "$TARGET" 2>/dev/null
-    exit 0
-  fi
-}
-
-READY=0
-for i in $(seq 1 60); do
-  sleep 2
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || exit 0
-  CONTENT=$(tmux capture-pane -t "$TARGET" -p 2>/dev/null)
-  if echo "$CONTENT" | LC_ALL=C grep -qF $'\xe2\x9d\xaf' 2>/dev/null; then
-    READY=1; break
-  fi
-  if echo "$CONTENT" | grep -q "high effort\|bypass perm\|accept edits" 2>/dev/null; then
-    READY=1; break
-  fi
-done
-[ $READY -eq 0 ] && sleep 15
-
-tmux load-buffer -b "$BUFFER" "$PROMPT"
-tmux paste-buffer -b "$BUFFER" -t "$TARGET"
-sleep 0.5
-tmux send-keys -t "$TARGET" Enter
-tmux delete-buffer -b "$BUFFER" 2>/dev/null
-rm -f "$PROMPT"
-
-while true; do
-  sleep 5
-  check_timeout
-  tmux display-message -t "$TARGET" -p "" 2>/dev/null || break
-done
-printf '%s\n' "pane_closed" > "$STATE_FILE"
-`;
-      writeFileSync(watcherFile, watcherContent, { mode: 0o755 });
-      const watcher = spawnProcess('bash', [watcherFile], { detached: true, stdio: 'ignore' });
-      attachTmuxWatcherFinalizer(db, watcher, agentSessionId, watcherStateFile);
-    }
+    enqueueDaemonWatch(db, {
+      pane_id: paneId,
+      session_id: agentSessionId,
+      ready_strategy: 'wait',
+      ready_markers: ['❯'],
+      fallback_markers: ['high effort', 'bypass perm', 'accept edits'],
+      exit_command: '/exit',
+      kill_grace_sec: 5,
+      timeout_sec: config.timeout,
+      prompt_path: promptFile,
+      buffer_name: bufferName,
+      finalizer_kind: 'reconcile',
+    });
   }
 
   return agentSessionId;
@@ -893,6 +778,18 @@ async function main() {
       console.error(`${C.red}Error:${C.reset} Not inside a tmux session. brain-conductor requires tmux for ${config.mode} mode. Use --pi-core for no-tmux execution.`);
       process.exit(1);
     }
+  }
+
+  // pi-ai / pi-agent-core are optional; only load them for the modes that need them.
+  if (config.mode === 'pi-core') {
+    try {
+      await ensurePiCoreDeps();
+    } catch (err: any) {
+      console.error(`${C.red}Error:${C.reset} ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  } else if (config.mode === 'pi') {
+    await loadPiCatalog();
   }
 
   const db = new BrainDB(process.env.BRAIN_DB_PATH);

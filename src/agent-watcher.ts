@@ -5,8 +5,7 @@
  * Driven by the `pane_watches` table; ticks every TICK_MS; one
  * `tmux list-panes -aF` per tick covers liveness for all watched panes.
  *
- * Gated behind BRAIN_WATCHER_MODE=daemon. When the env var is unset or
- * 'bash', callers keep emitting bash watchers and this file is dormant.
+ * This is the only watcher mode; the per-pane bash watchers were removed.
  */
 
 import { execFileSync, spawn } from 'node:child_process';
@@ -157,8 +156,16 @@ function tsFromMs(ms: number): string {
 
 // ── Helpers exposed to call-sites ─────────────────────────────────────────────
 
+let warnedBashMode = false;
+
+/** The daemon watcher is the only mode; BRAIN_WATCHER_MODE=bash is ignored. */
 export function watcherModeFromEnv(): 'daemon' | 'bash' {
-  return process.env.BRAIN_WATCHER_MODE === 'daemon' ? 'daemon' : 'bash';
+  if (!warnedBashMode && process.env.BRAIN_WATCHER_MODE === 'bash') {
+    warnedBashMode = true;
+    createServerLogger({ component: 'agent-watcher', room: process.env.BRAIN_ROOM || 'default' })
+      .log('BRAIN_WATCHER_MODE=bash is no longer supported (bash watchers were removed); using the daemon watcher');
+  }
+  return 'daemon';
 }
 
 export function enqueueDaemonWatch(db: BrainDB, params: PaneWatchInsert): number {

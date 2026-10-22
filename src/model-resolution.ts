@@ -1,7 +1,45 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { getModels, getProviders } from '@mariozechner/pi-ai';
+
+type PiAiModule = typeof import('@mariozechner/pi-ai');
+
+export const PI_AI_MISSING_MESSAGE = 'install @mariozechner/pi-ai to use mode=pi-core';
+
+let piAi: PiAiModule | null = null;
+let knownProviders: Set<string> | null = null;
+
+export function isModuleNotFound(err: unknown, pkg: string): boolean {
+  const e = err as { code?: string; message?: string } | null;
+  return !!e && (e.code === 'ERR_MODULE_NOT_FOUND' || e.code === 'MODULE_NOT_FOUND') &&
+    String(e.message ?? '').includes(pkg);
+}
+
+/**
+ * Load @mariozechner/pi-ai on demand. It is optional at runtime: only the
+ * pi-core path needs it, and model resolution degrades without it.
+ */
+export async function loadPiAi(): Promise<PiAiModule> {
+  if (piAi) return piAi;
+  try {
+    piAi = await import('@mariozechner/pi-ai');
+  } catch (err) {
+    if (isModuleNotFound(err, '@mariozechner/pi-ai')) throw new Error(PI_AI_MISSING_MESSAGE);
+    throw err;
+  }
+  knownProviders = new Set<string>(piAi.getProviders() as string[]);
+  return piAi;
+}
+
+/** Best-effort catalog load for model canonicalization; false if pi-ai is absent. */
+export async function loadPiCatalog(): Promise<boolean> {
+  try {
+    await loadPiAi();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface HermesModelSelection {
   provider?: string;
@@ -15,7 +53,6 @@ export interface ResolvedModelSpec {
   hermesSelection: HermesModelSelection;
 }
 
-const KNOWN_PROVIDERS = new Set<string>(getProviders() as string[]);
 const HERMES_MODEL_ALIASES = new Set(['sonnet', 'opus', 'haiku']);
 
 function normalizeProvider(value?: string): string | undefined {
@@ -38,7 +75,8 @@ function splitExplicitProvider(model: string): { provider: string; id: string } 
   if (slash <= 0) return undefined;
 
   const provider = model.slice(0, slash).trim().toLowerCase();
-  if (!KNOWN_PROVIDERS.has(provider)) return undefined;
+  // Without the pi-ai catalog, accept any plausible provider prefix.
+  if (knownProviders ? !knownProviders.has(provider) : !/^[a-z0-9][a-z0-9-]*$/.test(provider)) return undefined;
 
   const id = model.slice(slash + 1).trim();
   if (!id) return undefined;
@@ -47,8 +85,13 @@ function splitExplicitProvider(model: string): { provider: string; id: string } 
 }
 
 function findCanonicalModelId(provider: string, model: string): string | undefined {
+  if (!piAi) return undefined;
   const requested = model.trim().toLowerCase();
-  return getModels(provider as any).find((entry) => entry.id.toLowerCase() === requested)?.id;
+  try {
+    return piAi.getModels(provider as any).find((entry) => entry.id.toLowerCase() === requested)?.id;
+  } catch {
+    return undefined;
+  }
 }
 
 export function parseHermesModelSelection(yaml: string): HermesModelSelection {

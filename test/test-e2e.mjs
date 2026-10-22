@@ -11,17 +11,18 @@
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { unlinkSync, mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { SERVER_PATH, freshDbPath, cleanupDb } from './helpers.mjs';
 
-const DB_PATH = join(tmpdir(), `brain-e2e-${Date.now()}.db`);
+const DB_PATH = freshDbPath('brain-e2e');
 const PROJECT_DIR = join(tmpdir(), `brain-e2e-project-${Date.now()}`);
 let reqId = 1;
 
 // ── Server connection (same as test-tools.mjs) ──
 
 function startServer() {
-  const proc = spawn('node', ['dist/index.js'], {
+  const proc = spawn(process.execPath, [SERVER_PATH], {
     env: { ...process.env, BRAIN_DB_PATH: DB_PATH, BRAIN_ROOM: PROJECT_DIR },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -56,7 +57,11 @@ function startServer() {
 async function call(send, name, args = {}) {
   const result = await send('tools/call', { name, arguments: args });
   const text = result.content?.[0]?.text;
-  return text ? JSON.parse(text) : result;
+  try {
+    return text ? JSON.parse(text) : result;
+  } catch {
+    return { _raw: text }; // rendered (non-JSON) output, e.g. agents
+  }
 }
 
 // ── Helpers ──
@@ -93,21 +98,21 @@ async function run() {
     // ═══════════════════════════════════════════════
     header('PHASE 1: Lead Setup');
 
-    const lead = await call(send, 'brain_register', { name: 'lead' });
+    const lead = await call(send, 'register', { name: 'lead' });
     ok('Lead registered', lead.sessionId);
     console.log(`  Session: ${lead.sessionId}`);
 
     // Check memory from "previous sessions" (empty for first run)
-    const priorMemory = await call(send, 'brain_recall', {});
+    const priorMemory = await call(send, 'recall', {});
     ok('Memory starts empty', priorMemory.count === 0);
 
     // Store some initial knowledge
-    await call(send, 'brain_remember', {
+    await call(send, 'remember', {
       key: 'project-stack',
       content: 'Task Tracker API: TypeScript, Express-like patterns, in-memory store. No external deps.',
       category: 'architecture',
     });
-    await call(send, 'brain_remember', {
+    await call(send, 'remember', {
       key: 'coding-convention',
       content: 'Use strict TypeScript. All functions must have explicit return types. No any.',
       category: 'pattern',
@@ -119,7 +124,7 @@ async function run() {
     // ═══════════════════════════════════════════════
     header('PHASE 2: Task DAG Planning');
 
-    const plan = await call(send, 'brain_plan', {
+    const plan = await call(send, 'plan', {
       tasks: [
         {
           name: 'types',
@@ -166,7 +171,7 @@ async function run() {
     const planId = plan.plan_id;
 
     // Store shared context for agents
-    await call(send, 'brain_set', {
+    await call(send, 'set', {
       key: 'shared-context',
       value: JSON.stringify({
         plan_id: planId,
@@ -181,25 +186,25 @@ async function run() {
     header('PHASE 3: types-agent builds types');
 
     // Agent reads memory
-    const agentMemory = await call(send, 'brain_recall', {});
+    const agentMemory = await call(send, 'recall', {});
     ok('Agent recalls project memory', agentMemory.count === 2);
 
     // Agent reads shared context
-    const ctx = await call(send, 'brain_get', { key: 'shared-context' });
+    const ctx = await call(send, 'get', { key: 'shared-context' });
     ok('Agent reads shared context', ctx.found);
 
     // Agent claims the file
-    const typesClaim = await call(send, 'brain_claim', { resource: 'src/types.ts', ttl: 300 });
+    const typesClaim = await call(send, 'claim', { resource: 'src/types.ts', ttl: 300 });
     ok('types-agent claims src/types.ts', typesClaim.claimed);
 
     // Agent marks task running
     const typesTaskId = plan.tasks.find(t => t.name === 'types').id;
-    await call(send, 'brain_plan_update', {
+    await call(send, 'plan_update', {
       task_id: typesTaskId, status: 'running', agent_name: 'types-agent',
     });
 
     // Agent pulses heartbeat
-    const pulse1 = await call(send, 'brain_pulse', { status: 'working', progress: 'writing type definitions' });
+    const pulse1 = await call(send, 'pulse', { status: 'working', progress: 'writing type definitions' });
     ok('Heartbeat works', pulse1.ok);
 
     // Agent writes the actual code
@@ -243,7 +248,7 @@ export interface TaskFilters {
     ok('types-agent wrote src/types.ts', existsSync(join(PROJECT_DIR, 'src', 'types.ts')));
 
     // Agent publishes contract
-    await call(send, 'brain_contract_set', {
+    await call(send, 'contract_set', {
       entries: [
         { module: 'src/types.ts', name: 'Task', kind: 'provides', signature: '{"type":"interface","fields":["id:string","title:string","description:string","status:TaskStatus","createdAt:Date","updatedAt:Date"]}' },
         { module: 'src/types.ts', name: 'CreateTaskInput', kind: 'provides', signature: '{"type":"interface","fields":["title:string","description?:string"]}' },
@@ -254,15 +259,15 @@ export interface TaskFilters {
     });
 
     // Agent completes task
-    await call(send, 'brain_plan_update', {
+    await call(send, 'plan_update', {
       task_id: typesTaskId, status: 'done', result: 'Types defined: Task, CreateTaskInput, UpdateTaskInput, ApiResponse, TaskFilters',
     });
-    await call(send, 'brain_release', { resource: 'src/types.ts' });
-    await call(send, 'brain_post', { content: 'types-agent: done — defined 5 types in src/types.ts' });
-    await call(send, 'brain_pulse', { status: 'done', progress: 'types complete' });
+    await call(send, 'release', { resource: 'src/types.ts' });
+    await call(send, 'post', { content: 'types-agent: done — defined 5 types in src/types.ts' });
+    await call(send, 'pulse', { status: 'done', progress: 'types complete' });
 
     // Check DAG unlocked the next 3 tasks
-    const next1 = await call(send, 'brain_plan_next', { plan_id: planId });
+    const next1 = await call(send, 'plan_next', { plan_id: planId });
     ok('3 tasks unlocked after types done', next1.ready_tasks.length === 3);
     const readyNames = next1.ready_tasks.map(t => t.name).sort();
     ok('Correct tasks ready: api, store, validation', readyNames.join(',') === 'api,store,validation');
@@ -273,14 +278,14 @@ export interface TaskFilters {
     header('PHASE 4: 3 parallel agents build store, api, validation');
 
     // Agent 2a: store
-    const storeClaim = await call(send, 'brain_claim', { resource: 'src/store.ts', ttl: 300 });
+    const storeClaim = await call(send, 'claim', { resource: 'src/store.ts', ttl: 300 });
     ok('backend-agent claims src/store.ts', storeClaim.claimed);
 
     const storeTaskId = plan.tasks.find(t => t.name === 'store').id;
-    await call(send, 'brain_plan_update', { task_id: storeTaskId, status: 'running', agent_name: 'backend-agent' });
+    await call(send, 'plan_update', { task_id: storeTaskId, status: 'running', agent_name: 'backend-agent' });
 
     // Check contracts before writing
-    const storeContracts = await call(send, 'brain_contract_get', { kind: 'provides' });
+    const storeContracts = await call(send, 'contract_get', { kind: 'provides' });
     ok('backend-agent reads contracts before coding', storeContracts.length >= 5);
 
     const storeCode = `// src/store.ts — In-memory task store
@@ -345,23 +350,23 @@ export class TaskStore {
 `;
     writeFileSync(join(PROJECT_DIR, 'src', 'store.ts'), storeCode);
 
-    await call(send, 'brain_contract_set', {
+    await call(send, 'contract_set', {
       entries: [
         { module: 'src/store.ts', name: 'TaskStore', kind: 'provides', signature: '{"type":"class","methods":["create(input:CreateTaskInput):Task","get(id:string):Task|undefined","list(filters?:TaskFilters):Task[]","update(id:string,input:UpdateTaskInput):Task|undefined","delete(id:string):boolean","count():number"]}' },
         { module: 'src/store.ts', name: 'Task', kind: 'expects', signature: '{"type":"interface","fields":["id:string","title:string","description:string","status:TaskStatus","createdAt:Date","updatedAt:Date"]}' },
       ],
     });
 
-    await call(send, 'brain_plan_update', { task_id: storeTaskId, status: 'done', result: 'TaskStore with CRUD + filtering' });
-    await call(send, 'brain_release', { resource: 'src/store.ts' });
+    await call(send, 'plan_update', { task_id: storeTaskId, status: 'done', result: 'TaskStore with CRUD + filtering' });
+    await call(send, 'release', { resource: 'src/store.ts' });
     ok('store done', true);
 
     // Agent 2b: api
-    const apiClaim = await call(send, 'brain_claim', { resource: 'src/api.ts', ttl: 300 });
+    const apiClaim = await call(send, 'claim', { resource: 'src/api.ts', ttl: 300 });
     ok('backend-agent claims src/api.ts', apiClaim.claimed);
 
     const apiTaskId = plan.tasks.find(t => t.name === 'api').id;
-    await call(send, 'brain_plan_update', { task_id: apiTaskId, status: 'running', agent_name: 'backend-agent' });
+    await call(send, 'plan_update', { task_id: apiTaskId, status: 'running', agent_name: 'backend-agent' });
 
     const apiCode = `// src/api.ts — Route handlers
 import { TaskStore } from './store.js';
@@ -406,7 +411,7 @@ export class TaskAPI {
 `;
     writeFileSync(join(PROJECT_DIR, 'src', 'api.ts'), apiCode);
 
-    await call(send, 'brain_contract_set', {
+    await call(send, 'contract_set', {
       entries: [
         { module: 'src/api.ts', name: 'TaskAPI', kind: 'provides', signature: '{"type":"class","methods":["createTask(input:CreateTaskInput):ApiResponse<Task>","getTask(id:string):ApiResponse<Task>","listTasks(filters?:TaskFilters):ApiResponse<Task[]>","updateTask(id:string,input:UpdateTaskInput):ApiResponse<Task>","deleteTask(id:string):ApiResponse<{deleted:boolean}>"]}' },
         { module: 'src/api.ts', name: 'TaskStore', kind: 'expects', signature: '{"type":"class","methods":["create(input:CreateTaskInput):Task","get(id:string):Task|undefined","list(filters?:TaskFilters):Task[]","update(id:string,input:UpdateTaskInput):Task|undefined","delete(id:string):boolean","count():number"]}' },
@@ -415,16 +420,16 @@ export class TaskAPI {
       ],
     });
 
-    await call(send, 'brain_plan_update', { task_id: apiTaskId, status: 'done', result: 'TaskAPI with 5 route handlers' });
-    await call(send, 'brain_release', { resource: 'src/api.ts' });
+    await call(send, 'plan_update', { task_id: apiTaskId, status: 'done', result: 'TaskAPI with 5 route handlers' });
+    await call(send, 'release', { resource: 'src/api.ts' });
     ok('api done', true);
 
     // Agent 2c: validation
-    const valClaim = await call(send, 'brain_claim', { resource: 'src/validation.ts', ttl: 300 });
+    const valClaim = await call(send, 'claim', { resource: 'src/validation.ts', ttl: 300 });
     ok('backend-agent claims src/validation.ts', valClaim.claimed);
 
     const valTaskId = plan.tasks.find(t => t.name === 'validation').id;
-    await call(send, 'brain_plan_update', { task_id: valTaskId, status: 'running', agent_name: 'backend-agent' });
+    await call(send, 'plan_update', { task_id: valTaskId, status: 'running', agent_name: 'backend-agent' });
 
     const valCode = `// src/validation.ts — Input validation
 import { CreateTaskInput, UpdateTaskInput, TaskStatus } from './types.js';
@@ -456,19 +461,19 @@ export function validateUpdateInput(input: UpdateTaskInput): string | null {
 `;
     writeFileSync(join(PROJECT_DIR, 'src', 'validation.ts'), valCode);
 
-    await call(send, 'brain_contract_set', {
+    await call(send, 'contract_set', {
       entries: [
         { module: 'src/validation.ts', name: 'validateCreateInput', kind: 'provides', signature: '{"params":["input:CreateTaskInput"],"returns":"string|null"}' },
         { module: 'src/validation.ts', name: 'validateUpdateInput', kind: 'provides', signature: '{"params":["input:UpdateTaskInput"],"returns":"string|null"}' },
       ],
     });
 
-    await call(send, 'brain_plan_update', { task_id: valTaskId, status: 'done', result: 'Validation for create and update inputs' });
-    await call(send, 'brain_release', { resource: 'src/validation.ts' });
+    await call(send, 'plan_update', { task_id: valTaskId, status: 'done', result: 'Validation for create and update inputs' });
+    await call(send, 'release', { resource: 'src/validation.ts' });
     ok('validation done', true);
 
     // Check DAG status — integration should now be ready
-    const next2 = await call(send, 'brain_plan_next', { plan_id: planId });
+    const next2 = await call(send, 'plan_next', { plan_id: planId });
     ok('Integration task unlocked', next2.ready_tasks.length === 1 && next2.ready_tasks[0].name === 'integration');
 
     // ═══════════════════════════════════════════════
@@ -476,7 +481,7 @@ export function validateUpdateInput(input: UpdateTaskInput): string | null {
     // ═══════════════════════════════════════════════
     header('PHASE 5: Contract validation');
 
-    const contractCheck = await call(send, 'brain_contract_check', {});
+    const contractCheck = await call(send, 'contract_check', {});
     ok('All contracts valid', contractCheck.valid);
     console.log(`  Mismatches: ${contractCheck.mismatch_count}`);
 
@@ -485,11 +490,11 @@ export function validateUpdateInput(input: UpdateTaskInput): string | null {
     // ═══════════════════════════════════════════════
     header('PHASE 6: integration-agent wires everything together');
 
-    const intClaim = await call(send, 'brain_claim', { resource: 'src/index.ts', ttl: 300 });
+    const intClaim = await call(send, 'claim', { resource: 'src/index.ts', ttl: 300 });
     ok('integration-agent claims src/index.ts', intClaim.claimed);
 
     const intTaskId = plan.tasks.find(t => t.name === 'integration').id;
-    await call(send, 'brain_plan_update', { task_id: intTaskId, status: 'running', agent_name: 'integration-agent' });
+    await call(send, 'plan_update', { task_id: intTaskId, status: 'running', agent_name: 'integration-agent' });
 
     const indexCode = `// src/index.ts — Wire everything together
 import { TaskStore } from './store.js';
@@ -507,12 +512,12 @@ export function createTaskTracker(): TaskAPI {
 `;
     writeFileSync(join(PROJECT_DIR, 'src', 'index.ts'), indexCode);
 
-    await call(send, 'brain_plan_update', { task_id: intTaskId, status: 'done', result: 'Wired store+api+validation, exported public API' });
-    await call(send, 'brain_release', { resource: 'src/index.ts' });
+    await call(send, 'plan_update', { task_id: intTaskId, status: 'done', result: 'Wired store+api+validation, exported public API' });
+    await call(send, 'release', { resource: 'src/index.ts' });
     ok('integration done', true);
 
     // Tests task should now be ready
-    const next3 = await call(send, 'brain_plan_next', { plan_id: planId });
+    const next3 = await call(send, 'plan_next', { plan_id: planId });
     ok('Tests task unlocked', next3.ready_tasks.length === 1 && next3.ready_tasks[0].name === 'tests');
 
     // ═══════════════════════════════════════════════
@@ -521,7 +526,7 @@ export function createTaskTracker(): TaskAPI {
     header('PHASE 7: integration-agent writes tests');
 
     const testTaskId = plan.tasks.find(t => t.name === 'tests').id;
-    await call(send, 'brain_plan_update', { task_id: testTaskId, status: 'running', agent_name: 'integration-agent' });
+    await call(send, 'plan_update', { task_id: testTaskId, status: 'running', agent_name: 'integration-agent' });
 
     const testCode = `// src/tests.ts — Integration tests
 import { createTaskTracker } from './index.js';
@@ -583,7 +588,7 @@ process.exit(failed > 0 ? 1 : 0);
 `;
     writeFileSync(join(PROJECT_DIR, 'src', 'tests.ts'), testCode);
 
-    await call(send, 'brain_plan_update', { task_id: testTaskId, status: 'done', result: '10 integration tests' });
+    await call(send, 'plan_update', { task_id: testTaskId, status: 'done', result: '10 integration tests' });
     ok('tests written', true);
 
     // ═══════════════════════════════════════════════
@@ -591,12 +596,12 @@ process.exit(failed > 0 ? 1 : 0);
     // ═══════════════════════════════════════════════
     header('PHASE 8: Store learnings for future sessions');
 
-    await call(send, 'brain_remember', {
+    await call(send, 'remember', {
       key: 'task-tracker-api-surface',
       content: 'API: createTaskTracker() returns TaskAPI with createTask/getTask/listTasks/updateTask/deleteTask. All return ApiResponse<T>.',
       category: 'architecture',
     });
-    await call(send, 'brain_remember', {
+    await call(send, 'remember', {
       key: 'validation-rules',
       content: 'Title required, max 200 chars. Status must be pending|in_progress|done|cancelled.',
       category: 'gotcha',
@@ -604,7 +609,7 @@ process.exit(failed > 0 ? 1 : 0);
     ok('Stored 2 new memories for future sessions', true);
 
     // Verify total memories
-    const allMem = await call(send, 'brain_recall', {});
+    const allMem = await call(send, 'recall', {});
     ok(`Total memories: ${allMem.count}`, allMem.count === 4);
 
     // ═══════════════════════════════════════════════
@@ -612,23 +617,23 @@ process.exit(failed > 0 ? 1 : 0);
     // ═══════════════════════════════════════════════
     header('PHASE 9: Record agent metrics');
 
-    await call(send, 'brain_metric_record', {
+    await call(send, 'metric_record', {
       agent_name: 'types-agent', outcome: 'success',
       task_description: 'Define type interfaces', duration_seconds: 15,
       gate_passes: 1, tsc_errors: 0, files_changed: 1,
     });
-    await call(send, 'brain_metric_record', {
+    await call(send, 'metric_record', {
       agent_name: 'backend-agent', outcome: 'success',
       task_description: 'Build store, api, validation', duration_seconds: 45,
       gate_passes: 1, tsc_errors: 0, files_changed: 3,
     });
-    await call(send, 'brain_metric_record', {
+    await call(send, 'metric_record', {
       agent_name: 'integration-agent', outcome: 'success',
       task_description: 'Wire modules + write tests', duration_seconds: 30,
       gate_passes: 1, tsc_errors: 0, files_changed: 2,
     });
 
-    const metricsSummary = await call(send, 'brain_metrics', {});
+    const metricsSummary = await call(send, 'metrics', {});
     ok('3 agents tracked', metricsSummary.summary.length === 3);
     ok('All succeeded', metricsSummary.summary.every(s => s.successes > 0 && s.failures === 0));
 
@@ -637,14 +642,14 @@ process.exit(failed > 0 ? 1 : 0);
     // ═══════════════════════════════════════════════
     header('PHASE 10: Final status');
 
-    const finalPlan = await call(send, 'brain_plan_status', { plan_id: planId });
+    const finalPlan = await call(send, 'plan_status', { plan_id: planId });
     ok('All 6 tasks done', finalPlan.done === 6 && finalPlan.total === 6);
     console.log(`  Plan: ${finalPlan.done}/${finalPlan.total} tasks done`);
 
-    const agents = await call(send, 'brain_agents', {});
-    console.log(`  Active sessions: ${agents.total}`);
+    const agents = await call(send, 'agents', {});
+    console.log(`  Active sessions: ${agents.total ?? '(rendered output)'}`);
 
-    const allContracts = await call(send, 'brain_contract_get', {});
+    const allContracts = await call(send, 'contract_get', {});
     console.log(`  Contracts published: ${allContracts.length}`);
 
     // ═══════════════════════════════════════════════
@@ -689,7 +694,7 @@ process.exit(failed > 0 ? 1 : 0);
     console.log(`    ✓ Shared state (key-value context)`);
     console.log(`    ✓ Channel messaging (post/read)`);
     console.log(`    ✓ Agent metrics (3 agents tracked)`);
-    console.log(`    ✓ brain_wake schema (headless, model, timeout, cli)`);
+    console.log(`    ✓ wake schema (headless, model, timeout, cli)`);
     console.log(`    ✓ Auto-recovery error handling`);
     console.log(`    ✓ Real code generation (6 TypeScript files)`);
 
@@ -698,9 +703,7 @@ process.exit(failed > 0 ? 1 : 0);
 
   } finally {
     proc.kill();
-    try { unlinkSync(DB_PATH); } catch {}
-    try { unlinkSync(DB_PATH + '-wal'); } catch {}
-    try { unlinkSync(DB_PATH + '-shm'); } catch {}
+    cleanupDb(DB_PATH);
   }
 
   process.exit(T.fail > 0 ? 1 : 0);

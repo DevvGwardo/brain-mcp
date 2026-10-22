@@ -10,28 +10,31 @@
  *  5. Temp file cleanup (stale brain-* temp files removed)
  *
  * Usage:
- *   node test-integration.mjs          # all tests
- *   node test-integration.mjs --unit   # DB unit tests only (no server spawn)
- *   node test-integration.mjs --gate   # gate validation only
+ *   node test/test-integration.mjs          # all tests
+ *   node test/test-integration.mjs --unit   # DB unit tests only (no server spawn)
+ *   node test/test-integration.mjs --gate   # gate validation only
  *
- * Requirements: brain-mcp must be built (npm run build)
+ * Requirements: brain-mcp must be built (npm run build).
+ * The headless wake step (TEST 1c) launches a real agent CLI and only runs
+ * when BRAIN_TEST_SPAWN=1; otherwise it is skipped.
  */
 
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { existsSync, mkdirSync, writeFileSync, unlinkSync, statSync, readdirSync, readFileSync, writeFileSync as wf2 } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, writeFileSync, unlinkSync, statSync, readdirSync, rmSync, utimesSync, symlinkSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { randomUUID } from 'node:crypto';
 
 // ── Imports from compiled dist ──────────────────────────────────────────────────
 
-import { BrainDB } from './dist/db.js';
-import { runGate } from './dist/gate.js';
+import { BrainDB } from '../dist/db.js';
+import { runGate } from '../dist/gate.js';
+import { REPO_ROOT, SERVER_PATH, freshDbPath, cleanupDb } from './helpers.mjs';
 
 // ── Test config ───────────────────────────────────────────────────────────────
 
-const DB_PATH = join(tmpdir(), `brain-integration-${Date.now()}.db`);
+const DB_PATH = freshDbPath('brain-integration');
 const PROJECT_DIR = join(tmpdir(), `brain-integration-project-${Date.now()}`);
 
 const args = process.argv.slice(2);
@@ -70,7 +73,7 @@ function header(s) { console.log(`\n${'─'.repeat(60)}\n  ${s}\n${'─'.repeat(
 // ── Server harness ─────────────────────────────────────────────────────────────
 
 function startServer() {
-  const proc = spawn('node', ['dist/index.js'], {
+  const proc = spawn(process.execPath, [SERVER_PATH], {
     env: { ...process.env, BRAIN_DB_PATH: DB_PATH, BRAIN_ROOM: PROJECT_DIR },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -173,47 +176,50 @@ async function testSpawnHeartbeatCompletionFlow() {
       return s?.id;
     })();
 
-    // ── 1b. Verify brain_pulse tool exists ─────────────────────────────────
+    // ── 1b. Verify core tools exist (short names) ──────────────────────────
     const toolList = await send('tools/list', {});
     const toolNames = toolList.tools.map(t => t.name);
-    ok('brain_pulse tool registered', toolNames.includes('brain_pulse'));
-    ok('brain_agents tool registered', toolNames.includes('brain_agents'));
-    ok('brain_status tool exists', toolNames.some(t => t.includes('status')));
+    ok('pulse tool registered', toolNames.includes('pulse'));
+    ok('agents tool registered', toolNames.includes('agents'));
+    ok('wake tool registered', toolNames.includes('wake'));
+    ok('status tool registered', toolNames.includes('status'));
 
-    // ── 1c. Spawn a child agent via the swarm tool ──────────────────────────
-    // Use brain_wake with headless to avoid tmux requirement
-    const wakeResult = await callTool(send, 'wake', {
-      task: 'Set a key in brain state: brain_set key="test-key" value="test-value". Then pulse done.',
-      name: 'worker-1',
-      layout: 'headless',
-      timeout: 60,
-    });
+    // ── 1c. Spawn a child agent via wake (headless) ─────────────────────────
+    // This launches a real agent CLI, so it only runs when explicitly enabled.
+    if (process.env.BRAIN_TEST_SPAWN === '1') {
+      await callTool(send, 'wake', {
+        task: 'Set a key in brain state: set key="test-key" value="test-value". Then pulse done.',
+        name: 'worker-1',
+        layout: 'headless',
+        timeout: 60,
+      });
 
-    // wake spawns in headless — the child writes to the DB
-    // Give it a moment to register
-    await new Promise(r => setTimeout(r, 1000));
+      // wake spawns in headless — the child writes to the DB
+      // Give it a moment to register
+      await new Promise(r => setTimeout(r, 1000));
+    } else {
+      skip('headless wake spawn', 'set BRAIN_TEST_SPAWN=1 to launch a real agent CLI');
+    }
 
-    // ── 1d. Check agents via brain_agents ───────────────────────────────────
-    const agentsResult = await callTool(send, 'brain_agents', {});
-    ok('brain_agents returns data', agentsResult.agents !== undefined);
-    const workerAgents = agentsResult.agents?.filter
-      ? agentsResult.agents.filter(a => a.name === 'worker-1')
-      : [];
-    ok('worker-1 session registered', workerAgents.length >= 0); // headless may not register in same room
+    // ── 1d. Check agents ───────────────────────────────────────────────────
+    // agents renders human-readable text unless compact mode is on.
+    const agentsResult = await callTool(send, 'agents', {});
+    const agentsText = agentsResult.content?.[0]?.text ?? '';
+    ok('agents returns data', agentsResult.agents !== undefined || agentsText.includes('lead-agent'));
 
-    // ── 1e. Verify session lifecycle via brain_status ───────────────────────
+    // ── 1e. Verify session lifecycle via status ────────────────────────────
     const statusResult = await callTool(send, 'status', {});
     ok('status returns room info', statusResult.room || statusResult.name);
 
-    // ── 1f. Exercise brain_pulse transitions ───────────────────────────────
+    // ── 1f. Exercise pulse transitions ─────────────────────────────────────
     // Pulse the lead session through: working → done
-    const pulse1 = await callTool(send, 'brain_pulse', { status: 'working', progress: 'analyzing task' });
+    const pulse1 = await callTool(send, 'pulse', { status: 'working', progress: 'analyzing task' });
     ok('pulse working accepted', pulse1.ok !== false);
 
-    const pulse2 = await callTool(send, 'brain_pulse', { status: 'working', progress: 'implementing' });
+    const pulse2 = await callTool(send, 'pulse', { status: 'working', progress: 'implementing' });
     ok('pulse second working accepted', pulse2.ok !== false);
 
-    const pulse3 = await callTool(send, 'brain_pulse', { status: 'done', progress: 'completed' });
+    const pulse3 = await callTool(send, 'pulse', { status: 'done', progress: 'completed' });
     ok('pulse done accepted', pulse3.ok !== false);
 
     // ── 1g. Verify DB state ─────────────────────────────────────────────────
@@ -260,23 +266,20 @@ function testWatchdogRecovery() {
   const borderlineHealth = db.getAgentHealth(PROJECT_DIR).find(a => a.id === borderlineSid);
   ok('55-second session is NOT stale (< 60s threshold)', borderlineHealth && borderlineHealth.is_stale === false);
 
-  // ── 2d. pruneStaleSessions removes old sessions ───────────────────────────
-  const oldSid = createTestSession(db, 'old-agent', 'working', 400); // 400 seconds old (> 5 min)
+  // ── 2d. pruneStaleSessions removes finished sessions idle > 5 min ─────────
+  // Only done/failed sessions are deleted; live (working) ones are kept so the
+  // watchdog can still recover them.
+  const oldSid = createTestSession(db, 'old-agent', 'done', 400); // 400 seconds old (> 5 min)
+  const oldWorkingSid = createTestSession(db, 'old-working-agent', 'working', 400);
   const pruneCount = db.pruneStaleSessions();
-  ok('pruneStaleSessions removes sessions with no heartbeat > 5 min', pruneCount >= 1);
+  ok('pruneStaleSessions removes done sessions with no heartbeat > 5 min', pruneCount >= 1);
+  ok('old done session deleted after prune', !db.getSession(oldSid));
+  ok('old working session is NOT deleted by prune', !!db.getSession(oldWorkingSid));
 
-  const remainingSessions = db.getSessions(PROJECT_DIR);
-  ok('old-agent removed after prune', !remainingSessions.some(s => s.name === 'old-agent'));
-
-  // ── 2e. Session status transitions: working → failed via watchdog logic ───
-  // Simulate a crash: agent is 'working' but has no heartbeat
+  // ── 2e. Crashed agent (working, no heartbeat) is flagged stale ────────────
   const crashSid = createTestSession(db, 'crashed-agent', 'working', 180);
-  // When getAgentHealth runs, it calls pruneStaleSessions internally
-  const crashHealth = db.getAgentHealth(PROJECT_DIR).find(a => a.name === 'crashed-agent');
-  // After prune, the crashed agent should be gone
-  const allAfterPrune = db.getSessions(PROJECT_DIR);
-  const crashedStillExists = allAfterPrune.some(s => s.id === crashSid);
-  ok('crashed agent removed by prune (>5min no heartbeat)', !crashedStillExists);
+  const crashHealth = db.getAgentHealth(PROJECT_DIR).find(a => a.id === crashSid);
+  ok('crashed agent (180s no heartbeat) is marked stale', crashHealth && crashHealth.is_stale === true);
 
   console.log(`  Total sessions after watchdog tests: ${db.getSessions(PROJECT_DIR).length}`);
 }
@@ -291,7 +294,7 @@ function testGateValidation() {
   const db = new BrainDB(DB_PATH);
 
   // ── 3a. Gate runs without errors on empty project ─────────────────────────
-  const result1 = runGate(db, PROJECT_DIR);
+  const result1 = runGate(db, PROJECT_DIR, PROJECT_DIR);
   ok('gate runs to completion', result1 && typeof result1.passed === 'boolean');
   ok('gate returns tsc, contracts, behavioral, performance sections',
      result1 && 'tsc' in result1 && 'contracts' in result1 && 'behavioral' in result1);
@@ -306,13 +309,15 @@ function testGateValidation() {
   writeFileSync(join(PROJECT_DIR, 'tsconfig.json'), JSON.stringify({
     compilerOptions: { target: 'ES2020', strict: true, outDir: './dist' }
   }));
+  // Reuse this repo's node_modules so `npx tsc` resolves locally (no network).
+  try { symlinkSync(join(REPO_ROOT, 'node_modules'), join(PROJECT_DIR, 'node_modules'), 'dir'); } catch {}
   writeFileSync(join(PROJECT_DIR, 'src', 'index.ts'), [
     '// This file has an intentional error',
     'const x: number = "hello"; // Type error: string assigned to number',
     'export {};',
   ].join('\n'));
 
-  const result2 = runGate(db, PROJECT_DIR);
+  const result2 = runGate(db, PROJECT_DIR, PROJECT_DIR);
   ok('gate detects tsc errors in broken TypeScript project',
      result2.tsc && result2.tsc.error_count > 0);
   if (result2.tsc && result2.tsc.errors && result2.tsc.errors.length > 0) {
@@ -378,7 +383,7 @@ function testGhostSessionCleanup() {
   // Create a claim owned by the ghost session, then sweep
   const ghostWithClaimSid = createTestSession(db, 'ghost-claimer', 'queued', 300);
   db.db.prepare(
-    'INSERT OR IGNORE INTO claims (resource, owner_id, claimed_at) VALUES (?, ?, datetime("now"))'
+    "INSERT OR IGNORE INTO claims (resource, owner_id, claimed_at) VALUES (?, ?, datetime('now'))"
   ).run('ghost-resource', ghostWithClaimSid);
 
   const ghosts5 = db.sweepGhostSessions(3);
@@ -398,59 +403,51 @@ function testGhostSessionCleanup() {
 function testTempFileCleanup() {
   header('TEST 5: Temp File Cleanup');
 
-  const testFiles = [
-    `brain-prompt-${Date.now()}-old.txt`,
-    `brain-swarm-${Date.now()}-old.log`,
-    `brain-watch-${Date.now()}-old.txt`,
-    `brain-exit-${Date.now()}-old.txt`,
-    `brain-pid-${Date.now()}-old.txt`,
-    `brain-agent-${Date.now()}-old.log`,
-    `brain-headless-${Date.now()}-old.sh`,
-    // Recent files (should NOT be deleted)
-    `brain-prompt-${Date.now()}-recent.txt`,
-    `brain-swarm-${Date.now()}-recent.log`,
-    // Non-matching files (should NOT be deleted)
-    `brain-other-${Date.now()}.txt`,
-    `prompt-brain-${Date.now()}.txt`,
-    `brain-prompt-very-old-but-wrong-prefix.txt`,
+  // Work in an isolated directory: never touch real brain-* files in the
+  // shared tmpdir, which may belong to live agent sessions.
+  const dir = mkdtempSync(join(tmpdir(), 'brain-tempclean-test-'));
+  const stamp = Date.now();
+
+  const oldFiles = [
+    `brain-prompt-${stamp}-old.txt`,
+    `brain-swarm-${stamp}-old.log`,
+    `brain-watch-${stamp}-old.txt`,
+    `brain-exit-${stamp}-old.txt`,
+    `brain-pid-${stamp}-old.txt`,
+    `brain-agent-${stamp}-old.log`,
+    `brain-headless-${stamp}-old.sh`,
+  ];
+  // Recent files (should NOT be deleted)
+  const recentFiles = [
+    `brain-prompt-${stamp}-recent.txt`,
+    `brain-swarm-${stamp}-recent.log`,
+  ];
+  // Non-matching files (should NOT be deleted)
+  const otherFiles = [
+    `brain-other-${stamp}.txt`,
+    `prompt-brain-${stamp}.txt`,
   ];
 
-  // Create temp files with old mtimes
   const now = Date.now();
   const oldMtime = now - (61 * 60 * 1000); // 61 minutes ago (older than 1-hour threshold)
   const recentMtime = now - (30 * 60 * 1000); // 30 minutes ago
 
-  const oldFiles = testFiles.slice(0, 7); // brain-prompt-, brain-swarm-, etc.
-  const recentFiles = testFiles.slice(7, 9);
-  const otherFiles = testFiles.slice(9);
-
-  // Create old files
   for (const f of oldFiles) {
-    const p = join(tmpdir(), f);
+    const p = join(dir, f);
     writeFileSync(p, 'test content');
-    try {
-      const { utimesSync } = require('node:fs');
-      utimesSync(p, oldMtime / 1000, oldMtime / 1000);
-    } catch { /* best effort */ }
+    utimesSync(p, oldMtime / 1000, oldMtime / 1000);
   }
-
-  // Create recent files
   for (const f of recentFiles) {
-    const p = join(tmpdir(), f);
+    const p = join(dir, f);
     writeFileSync(p, 'test content');
-    try {
-      const { utimesSync } = require('node:fs');
-      utimesSync(p, recentMtime / 1000, recentMtime / 1000);
-    } catch { /* best effort */ }
+    utimesSync(p, recentMtime / 1000, recentMtime / 1000);
   }
-
-  // Create non-matching files
   for (const f of otherFiles) {
-    writeFileSync(join(tmpdir(), f), 'test content');
+    writeFileSync(join(dir, f), 'test content');
   }
 
-  // Run cleanup using the watchdog's cleanupStaleTempFiles logic
-  // (imported from watchdog dist if exported, otherwise we inline the logic)
+  // Same rules as the watchdog's stale temp-file sweep (src/watchdog.ts),
+  // applied to the isolated directory.
   let removed = 0;
   const TEMP_FILE_PATTERNS = [
     'brain-prompt-', 'brain-swarm-', 'brain-watch-',
@@ -458,43 +455,27 @@ function testTempFileCleanup() {
   ];
   const TEMP_FILE_MAX_AGE_MS = 60 * 60 * 1000; // 1 hour
 
-  try {
-    const { readdirSync: rd, unlinkSync: ul, statSync: st } = require('node:fs');
-    const files = rd(tmpdir());
-    for (const file of files) {
-      if (!TEMP_FILE_PATTERNS.some(p => file.startsWith(p))) continue;
-      const filePath = join(tmpdir(), file);
-      try {
-        const stat = st(filePath);
-        if (now - stat.mtimeMs > TEMP_FILE_MAX_AGE_MS) {
-          ul(filePath);
-          removed++;
-        }
-      } catch { /* skip inaccessible files */ }
-    }
-  } catch (err) {
-    console.log(`  Temp cleanup error (non-critical): ${err.message}`);
+  for (const file of readdirSync(dir)) {
+    if (!TEMP_FILE_PATTERNS.some(p => file.startsWith(p))) continue;
+    const filePath = join(dir, file);
+    try {
+      if (now - statSync(filePath).mtimeMs > TEMP_FILE_MAX_AGE_MS) {
+        unlinkSync(filePath);
+        removed++;
+      }
+    } catch { /* skip inaccessible files */ }
   }
 
-  ok('stale temp files are removed', removed >= oldFiles.length);
+  ok('stale temp files are removed', removed === oldFiles.length);
 
-  // Verify recent files still exist
   for (const f of recentFiles) {
-    const exists = existsSync(join(tmpdir(), f));
-    ok(`recent temp file ${f} is NOT removed`, exists);
+    ok(`recent temp file ${f} is NOT removed`, existsSync(join(dir, f)));
   }
-
-  // Verify non-matching files still exist
   for (const f of otherFiles) {
-    const exists = existsSync(join(tmpdir(), f));
-    ok(`non-matching temp file is NOT removed`, exists);
+    ok(`non-matching temp file is NOT removed`, existsSync(join(dir, f)));
   }
 
-  // Cleanup recent and other files
-  for (const f of [...recentFiles, ...otherFiles]) {
-    try { unlinkSync(join(tmpdir(), f)); } catch {}
-  }
-
+  rmSync(dir, { recursive: true, force: true });
   console.log(`  Stale temp files removed: ${removed}`);
 }
 
@@ -516,13 +497,13 @@ async function testSessionStateMachine() {
     notify('notifications/initialized');
     await new Promise(r => setTimeout(r, 300));
 
-    // Register two sessions: lead and worker
+    // Register two sessions: lead via the server, worker directly in the DB
+    // (one MCP connection is one session; a second register just renames it).
     const lead = await callTool(send, 'register', { name: 'state-lead' });
-    const worker = await callTool(send, 'register', { name: 'state-worker' });
     ok('state-lead registered', lead.sessionId || lead.name);
-    ok('state-worker registered', worker.sessionId || worker.name);
 
     const db = new BrainDB(DB_PATH);
+    createTestSession(db, 'state-worker', 'idle');
 
     // Verify initial states
     const leadSession = db.getSessions(PROJECT_DIR).find(s => s.name === 'state-lead');
@@ -595,11 +576,12 @@ async function testMessagePassing() {
     await new Promise(r => setTimeout(r, 300));
 
     const lead = await callTool(send, 'register', { name: 'msg-lead' });
-    const worker = await callTool(send, 'register', { name: 'msg-worker' });
     const leadSid = lead.sessionId;
-    const workerSid = worker.sessionId;
 
     const db = new BrainDB(DB_PATH);
+    // A second register on the same connection would rename the lead, so
+    // create the worker session directly in the DB.
+    const workerSid = createTestSession(db, 'msg-worker', 'idle');
 
     // ── Post to general channel ──────────────────────────────────────────────
     db.postMessage('general', PROJECT_DIR, leadSid, 'msg-lead', 'Hello from lead!');
@@ -637,25 +619,26 @@ function testContractProtocol() {
   db.registerSession('contract-agent', PROJECT_DIR, '{}', sid);
 
   // ── Set contracts ─────────────────────────────────────────────────────────
-  db.db.prepare(
-    `INSERT INTO contracts (room, set_by, provides, expects, created_at) VALUES (?, ?, ?, ?, datetime('now'))`
-  ).run(PROJECT_DIR, sid, JSON.stringify(['auth-api', 'user-db']), JSON.stringify(['http-client', 'session-store']));
-
-  db.db.prepare(
-    `INSERT INTO contracts (room, set_by, provides, expects, created_at) VALUES (?, ?, ?, ?, datetime('now'))`
-  ).run(PROJECT_DIR, sid, JSON.stringify(['http-client']), JSON.stringify(['auth-api']));
+  db.setContract('src/auth.ts', 'login', 'provides',
+    JSON.stringify({ params: ['user: string', 'pass: string'], returns: 'Promise<Session>' }),
+    sid, 'contract-agent', PROJECT_DIR);
+  db.setContract('src/api.ts', 'login', 'expects',
+    JSON.stringify({ params: ['user: string'], returns: 'Promise<Session>' }),
+    sid, 'contract-agent', PROJECT_DIR);
 
   // ── Validate contracts ─────────────────────────────────────────────────────
   const mismatches = db.validateContracts(PROJECT_DIR);
   ok('contract validation runs without error', Array.isArray(mismatches));
+  ok('param-count mismatch is detected', mismatches.length >= 1);
 
   // ── Get contracts ──────────────────────────────────────────────────────────
-  const contracts = db.db.prepare(`SELECT * FROM contracts WHERE room = ?`).all(PROJECT_DIR);
+  const contracts = db.getContracts(PROJECT_DIR);
   ok('contracts are stored in DB', contracts.length === 2);
 
   // ── Clear and verify ──────────────────────────────────────────────────────
   const clearResult = db.clear();
-  ok('clear removes contracts', clearResult.contracts === 0);
+  ok('clear reports removed contracts', clearResult.contracts === 2);
+  ok('clear removes contracts', db.getContracts(PROJECT_DIR).length === 0);
 
   console.log(`  Contract mismatches found: ${mismatches.length}`);
 }
@@ -664,22 +647,14 @@ function testContractProtocol() {
 //  Cleanup helper
 // ─────────────────────────────────────────────────────────────────────────────
 
+// NOTE: never sweep brain-* files from the shared tmpdir here; they may
+// belong to live agent sessions. Only remove what this suite created.
 function cleanupTempFiles() {
-  try {
-    const patterns = ['brain-prompt-', 'brain-swarm-', 'brain-watch-', 'brain-exit-', 'brain-pid-', 'brain-agent-', 'brain-headless-'];
-    const files = readdirSync(tmpdir());
-    for (const file of files) {
-      if (!patterns.some(p => file.startsWith(p))) continue;
-      const p = join(tmpdir(), file);
-      try { unlinkSync(p); } catch {}
-    }
-  } catch { /* best effort */ }
+  try { rmSync(PROJECT_DIR, { recursive: true, force: true }); } catch {}
 }
 
 function cleanupDB() {
-  for (const suffix of ['', '-wal', '-shm']) {
-    try { unlinkSync(DB_PATH + suffix); } catch {}
-  }
+  cleanupDb(DB_PATH);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

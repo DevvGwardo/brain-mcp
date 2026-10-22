@@ -10,26 +10,24 @@
  * Plus integration scenarios:
  *   4. Recovery simulation — "forget everything" then restore via checkpoint
  *   5. Cross-session isolation — two agents' context doesn't bleed
- *   6. Autopilot auto-checkpoint — brain meta-tool triggers checkpoint at 12 calls
+ *   6. Autopilot auto-checkpoint — control meta-tool triggers checkpoint at 12 calls
  *   7. Memory access tracking — recall bumps access_count
  *   8. Context + checkpoint interplay — checkpoint_restore returns recent context
  *
- * Run: node test-context.mjs
+ * Run: npm run build && node test/test-context.mjs
  */
 
 import { spawn } from 'node:child_process';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { unlinkSync } from 'node:fs';
+import { SERVER_PATH, freshDbPath, cleanupDb } from './helpers.mjs';
 import { createInterface } from 'node:readline';
 
-const DB_PATH = join(tmpdir(), `brain-ctx-test-${Date.now()}.db`);
+const DB_PATH = freshDbPath('brain-ctx-test');
 let reqId = 1;
 
 // ── Server harness ──────────────────────────────────────────────────────────
 
 function startServer(envOverrides = {}) {
-  const proc = spawn('node', ['dist/index.js'], {
+  const proc = spawn(process.execPath, [SERVER_PATH], {
     env: { ...process.env, BRAIN_DB_PATH: DB_PATH, ...envOverrides },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -437,9 +435,9 @@ async function run() {
     const preCheck = await callTool(srvAuto.send, 'checkpoint_restore', {});
     ok('no checkpoint before autopilot work', preCheck.found === false);
 
-    // Make 13 calls via the brain meta-tool (threshold is 12)
+    // Make 13 calls via the control meta-tool (threshold is 12)
     for (let i = 1; i <= 13; i++) {
-      await callTool(srvAuto.send, 'brain', {
+      await callTool(srvAuto.send, 'control', {
         action: 'set',
         key: `auto-k${i}`,
         value: `val${i}`,
@@ -448,7 +446,7 @@ async function run() {
 
     // Autopilot should have saved a checkpoint at call 12
     const autoCheck = await callTool(srvAuto.send, 'checkpoint_restore', {});
-    ok('autopilot auto-checkpoint exists after 12 brain calls', autoCheck.found === true);
+    ok('autopilot auto-checkpoint exists after 12 control calls', autoCheck.found === true);
     ok('auto-checkpoint has progress info', autoCheck.state?.progress_summary?.includes('12'));
 
     srvAuto.proc.kill();
@@ -899,14 +897,13 @@ async function run() {
   console.log(`${'═'.repeat(60)}\n`);
 
   // Cleanup
-  try { unlinkSync(DB_PATH); } catch {}
-  try { unlinkSync(DB_PATH + '-wal'); } catch {}
-  try { unlinkSync(DB_PATH + '-shm'); } catch {}
+  cleanupDb(DB_PATH);
 
   process.exit(totalFail > 0 ? 1 : 0);
 }
 
 run().catch((err) => {
   console.error('Test runner error:', err);
+  cleanupDb(DB_PATH);
   process.exit(1);
 });

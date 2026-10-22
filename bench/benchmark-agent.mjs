@@ -1,3 +1,5 @@
+// Live benchmark: drives the real `hermes` CLI (needs API keys) and therefore
+// whatever brain DB that Hermes install is configured with. Not run in CI.
 import { spawn } from 'child_process';
 import { promisify } from 'util';
 
@@ -53,7 +55,7 @@ async function runHermesTask(task, iteration) {
 
 async function getMetrics() {
   try {
-    const result = await exec('hermes', ['-q', '-p', 'brain_metrics view=spawn_summary'], {
+    const result = await exec('hermes', ['-q', '-p', 'metrics view=spawn_summary'], {
       encoding: 'utf8',
     });
     return { spawn_time: result.stdout?.slice(0, 200) };

@@ -1,7 +1,9 @@
 import { spawn } from 'child_process';
 import { randomUUID } from 'crypto';
+import { SERVER_PATH, freshDbPath, cleanupDb } from './helpers.mjs';
 
-const SERVER = '/Users/devgwardo/brain-mcp/dist/index.js';
+// Always run against a throwaway DB, never the real ~/.claude/brain/brain.db.
+const DB_PATH = freshDbPath('brain-smoke');
 
 class MCPClient {
   constructor(proc) {
@@ -36,7 +38,11 @@ class MCPClient {
   async callTool(name, args = {}) {
     const res = await this.send('tools/call', { name, arguments: args });
     if (res.error) return { ok: false, error: res.error };
+    if (res.result?.isError) return { ok: false, error: res.result.content?.[0]?.text ?? 'tool error' };
     return { ok: true, data: res.result };
+  }
+  notify(method, params = {}) {
+    this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', method, params }) + '\n');
   }
   close() { this.proc.stdin.end(); }
 }
@@ -50,7 +56,10 @@ function report(name, ok, detail = '') {
 }
 
 try {
-  const proc = spawn('node', [SERVER], { stdio: ['pipe', 'pipe', 'pipe'] });
+  const proc = spawn(process.execPath, [SERVER_PATH], {
+    env: { ...process.env, BRAIN_DB_PATH: DB_PATH },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
   const client = new MCPClient(proc);
 
   // Initialize
@@ -60,7 +69,7 @@ try {
     clientInfo: { name: 'smoke-test', version: '1.0' }
   });
   report('initialize', !!init.result, init.error?.message || '');
-  await client.send('initialized');
+  client.notify('notifications/initialized');
 
   // 1. Register session
   const reg = await client.callTool('register', { name: 'smoke-test-agent' });
@@ -124,7 +133,7 @@ try {
     module: 'smoke-test.ts',
     name: 'testFunc',
     kind: 'provides',
-    signature: { params: ['x: number'], returns: 'string' }
+    signature: JSON.stringify({ params: ['x: number'], returns: 'string' }),
   });
   report('contract.set', contractSet.ok, JSON.stringify(contractSet.error || ''));
 
@@ -159,6 +168,8 @@ try {
 } catch (err) {
   report('FATAL', false, err.message);
 }
+
+cleanupDb(DB_PATH);
 
 // Report
 console.log('\n=== brain-mcp smoke test ===\n');

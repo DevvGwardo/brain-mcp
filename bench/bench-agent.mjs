@@ -1,10 +1,11 @@
+// Live benchmark: drives the real `hermes` CLI (needs API keys) and therefore
+// whatever brain DB that Hermes install is configured with. Not run in CI.
 import { spawn } from 'child_process';
-import { BrainDB } from './dist/db.js';
 
 const TASKS = [
   { name: 'echo', prompt: 'say exactly: hello world' },
   { name: 'math', prompt: 'calculate 5 + 7 and tell me only the number' },
-  { name: 'memory', prompt: 'brain_set key="bench_test" value="test_value" scope="room" && brain_status' },
+  { name: 'memory', prompt: 'set key="bench_test" value="test_value" scope="room" && status' },
 ];
 
 const ITERATIONS = 3;

@@ -1,6 +1,8 @@
+// Live benchmark: drives the real `hermes` CLI (needs API keys) and therefore
+// whatever brain DB that Hermes install is configured with. Not run in CI.
 import { spawn } from 'child_process';
 import { promisify } from 'util';
-import { BrainDB } from './dist/db.js';
+import { BrainDB } from '../dist/db.js';
 
 const exec = promisify(spawn);
 
@@ -19,7 +21,7 @@ async function spawnHermes(name, task, room) {
     const proc = spawn('hermes', [
       '-q',
       '--dangerously-skip-permissions',
-      '-p', `brain_register name="${name}" && brain_wake name="${name}-worker" task="${task}" cli="hermes" layout="headless"`
+      '-p', `register name="${name}" && wake name="${name}-worker" task="${task}" cli="hermes" layout="headless"`
     ], {
       env: { ...process.env, BRAIN_ROOM: room },
       stdio: ['pipe', 'pipe', 'pipe']
@@ -49,7 +51,8 @@ async function benchmark() {
   console.log('\n🧠 Brain-MCP Agent Spawn Benchmark\n');
   console.log('='.repeat(50));
 
-  const db = new BrainDB();
+  // Reads the sessions the spawned agents registered (same DB Hermes uses).
+  const db = new BrainDB(process.env.BRAIN_DB_PATH);
   const room = 'spawn-bench-' + Date.now();
 
   const results = [];

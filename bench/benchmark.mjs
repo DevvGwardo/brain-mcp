@@ -3,19 +3,24 @@
  * Brain MCP Benchmark Suite
  * Tests real latency and throughput of the coordination layer.
  * 
- * Run: node benchmark.mjs
+ * Run: npm run build && node bench/benchmark.mjs
+ *
+ * Uses a throwaway DB (never ~/.claude/brain/brain.db).
  */
 
 import Database from 'better-sqlite3';
 import { randomUUID } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { homedir } from 'node:os';
 import { spawn } from 'node:child_process';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { BrainDB } from '../dist/db.js';
+import { SERVER_PATH, freshDbPath, cleanupDb } from '../test/helpers.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const DB_PATH = join(homedir(), '.claude', 'brain', 'brain.db');
+const DB_PATH = freshDbPath('brain-bench');
+// Create the schema with the real BrainDB, then benchmark raw SQLite on it.
+new BrainDB(DB_PATH).close();
 
 // ─── Colors ──────────────────────────────────────────────────────────────────
 const cyan = (t) => `\x1b[36m${t}\x1b[0m`;
@@ -166,38 +171,45 @@ async function runSQLiteBenchmarks() {
  * Spawn a minimal MCP client that calls a single tool and measures round-trip.
  */
 function mcpCall(toolName, toolArgs = {}) {
+  // Cold round-trip: spawn the server on a throwaway DB, handshake, call one tool.
   return new Promise((resolve, reject) => {
-    const proc = spawn('node', [
-      '--input-type=module',
-      '-e', `
-import { Client } from '${import.meta.dirname}/node_modules/@modelcontextprotocol/sdk/dist/index.js';
-const client = new Client({ name: 'bench', version: '1.0' }, { capabilities: {} });
-await client.connect({ transport: 'stdio' });
-const start = performance.now();
-try {
-  const result = await client.callTool({ name: '${toolName}', arguments: ${JSON.stringify(toolArgs)} });
-  resolve(performance.now() - start);
-} catch(e) {
-  reject(e);
-} finally {
-  await client.close();
-}
-      `
-    ], { 
-      cwd: __dirname, 
-      stdio: ['ignore', 'pipe', 'pipe'] 
+    const dbPath = freshDbPath('brain-bench-mcp');
+    const proc = spawn(process.execPath, [SERVER_PATH], {
+      env: { ...process.env, BRAIN_DB_PATH: dbPath },
+      stdio: ['pipe', 'pipe', 'pipe'],
     });
-    
-    let stdout = '';
+    const start = performance.now();
+    let buf = '';
     let stderr = '';
-    proc.stdout.on('data', (d) => stdout += d);
-    proc.stderr.on('data', (d) => stderr += d);
-    proc.on('close', (code) => {
-      if (code !== 0 && !stdout.includes('ms')) {
-        reject(new Error(`MCP call failed: ${stderr || stdout} (code ${code})`));
-      } else {
-        resolve(parseFloat(stdout));
+    const done = (err, value) => {
+      clearTimeout(timer);
+      proc.kill();
+      cleanupDb(dbPath);
+      err ? reject(err) : resolve(value);
+    };
+    const timer = setTimeout(() => done(new Error(`timeout: ${stderr.slice(0, 200)}`)), 15000);
+    const write = (msg) => proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', ...msg }) + '\n');
+    proc.stderr.on('data', (d) => { stderr += d; });
+    proc.on('error', (e) => done(e));
+    proc.stdout.on('data', (d) => {
+      buf += d;
+      const lines = buf.split('\n');
+      buf = lines.pop() || '';
+      for (const line of lines) {
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 1) {
+          write({ method: 'notifications/initialized' });
+          write({ id: 2, method: 'tools/call', params: { name: toolName, arguments: toolArgs } });
+        } else if (msg.id === 2) {
+          if (msg.error) done(new Error(msg.error.message));
+          else done(null, performance.now() - start);
+        }
       }
+    });
+    write({
+      id: 1, method: 'initialize',
+      params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'bench', version: '1.0' } },
     });
   });
 }
@@ -207,10 +219,10 @@ async function runMCPToolBenchmarks() {
   console.log(yellow('  note: includes Node.js startup + MCP handshake + tool execution\n'));
 
   const tools = [
-    { name: 'brain_status', args: {} },
-    { name: 'brain_sessions', args: {} },
-    { name: 'brain_keys', args: {} },
-    { name: 'brain_claims', args: {} },
+    { name: 'status', args: {} },
+    { name: 'sessions', args: {} },
+    { name: 'keys', args: {} },
+    { name: 'claims', args: {} },
   ];
 
   for (const tool of tools) {
@@ -234,7 +246,7 @@ async function runMCPToolBenchmarks() {
     }
   }
   
-  console.log(yellow('\n  (5 samples per tool — Node.js process spawn per call adds ~50-100ms overhead)'));
+  console.log(yellow('\n  (5 samples per tool — includes server spawn + handshake per call)'));
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -247,10 +259,11 @@ async function main() {
 
   await runSQLiteBenchmarks();
   await runMCPToolBenchmarks();
+  cleanupDb(DB_PATH);
 
   console.log(bold('\n═══ Summary ═══'));
   console.log(`SQLite layer: sub-millisecond for all core operations`);
-  console.log(`MCP tool calls: ~50-150ms per call (dominated by Node.js startup)`);
+  console.log(`MCP tool calls (cold): dominated by server startup; warm calls: see bench/benchmark-mcp.mjs`);
   console.log(`  -> Use Python hermes.db.BrainDB for high-frequency coordination`);
   console.log(`  -> MCP tools are fine for agent-level operations (spawn, gate, etc.)`);
 }

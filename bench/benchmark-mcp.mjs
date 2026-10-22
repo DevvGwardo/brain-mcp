@@ -6,11 +6,16 @@
 
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { SERVER_PATH, freshDbPath, cleanupDb } from '../test/helpers.mjs';
+
+// Run: npm run build && node bench/benchmark-mcp.mjs
+// Uses a throwaway DB (never ~/.claude/brain/brain.db).
+const DB_PATH = freshDbPath('brain-bench-mcp');
 
 function main() {
   return new Promise((resolveMain, rejectMain) => {
-    const proc = spawn('node', ['dist/index.js'], {
-      cwd: '/Users/devgwardo/brain-mcp',
+    const proc = spawn(process.execPath, [SERVER_PATH], {
+      env: { ...process.env, BRAIN_DB_PATH: DB_PATH },
       stdio: ['pipe', 'pipe', 'pipe']
     });
 
@@ -60,7 +65,7 @@ function main() {
     }).catch(rejectMain);
 
     async function runBench() {
-      const tools = ['brain_status', 'brain_sessions', 'brain_keys', 'brain_claims', 'brain_metrics'];
+      const tools = ['status', 'sessions', 'keys', 'claims', 'metrics'];
       const callsPerTool = 30;
 
       console.log(`\n═══ MCP Tool Layer (stdio JSON-RPC, ${callsPerTool} calls each) ═══\n`);
@@ -100,7 +105,8 @@ function main() {
   });
 }
 
-main().then(() => process.exit(0)).catch(e => {
+main().then(() => { cleanupDb(DB_PATH); process.exit(0); }).catch(e => {
+  cleanupDb(DB_PATH);
   console.error('Fatal:', e.message);
   process.exit(1);
 });

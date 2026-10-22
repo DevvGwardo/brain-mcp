@@ -3,7 +3,7 @@
  * Brain-MCP SQLite Optimization Benchmark
  * Measures before/after impact of: WAL mode, statement caching, pragmas.
  *
- * Run: node benchmark-sqlite.mjs
+ * Run: node bench/benchmark-sqlite.mjs
  */
 
 import Database from 'better-sqlite3';
@@ -11,16 +11,17 @@ import { randomUUID } from 'node:crypto';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, unlinkSync } from 'node:fs';
+import { freshDbPath, cleanupDb } from '../test/helpers.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const TEST_DB = join(__dirname, 'benchmark-test.db');
-
-// Cleanup
-import { unlinkSync, existsSync } from 'node:fs';
-['benchmark-test.db', 'benchmark-test.db-wal', 'benchmark-test.db-shm'].forEach(f => {
-  try { if (existsSync(f)) unlinkSync(f); } catch {}
-});
+// Throwaway DB in its own temp dir (never ~/.claude/brain/brain.db).
+const TEST_DB = freshDbPath('brain-bench-sqlite');
+const removeTestDb = () => {
+  for (const suffix of ['', '-wal', '-shm']) {
+    try { unlinkSync(TEST_DB + suffix); } catch {}
+  }
+};
 
 const cyan = (t) => `\x1b[36m${t}\x1b[0m`;
 const green = (t) => `\x1b[32m${t}\x1b[0m`;
@@ -134,7 +135,7 @@ async function runBenchmarks() {
     db.prepare(`DELETE FROM sessions WHERE room = ?`).run(room);
     db.prepare(`DELETE FROM messages WHERE room = ?`).run(room);
     db.close();
-    try { ['benchmark-test.db', 'benchmark-test.db-wal', 'benchmark-test.db-shm'].forEach(f => { try { unlinkSync(f); } catch {} }); } catch {}
+    removeTestDb();
   }
 
   // ── OPTIMIZED: WAL + NORMAL sync + cache ──────────────────────────────────────
@@ -262,9 +263,7 @@ async function runBenchmarks() {
   console.log(`  - NORMAL sync: safe with WAL, skips one fsync per transaction`);
 
   // Cleanup
-  ['benchmark-test.db', 'benchmark-test.db-wal', 'benchmark-test.db-shm'].forEach(f => {
-    try { unlinkSync(f); } catch {}
-  });
+  cleanupDb(TEST_DB);
 }
 
 runBenchmarks().catch(console.error);

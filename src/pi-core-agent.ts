@@ -10,14 +10,34 @@
  * - Structured result passing back to conductor
  */
 
-import { Agent } from '@mariozechner/pi-agent-core';
-import { getModel } from '@mariozechner/pi-ai';
 import type { Model, ThinkingBudgets } from '@mariozechner/pi-ai';
 import type { AgentEvent, ThinkingLevel } from '@mariozechner/pi-agent-core';
 import { BrainDB } from './db.js';
-import { resolvePiModelSpec } from './model-resolution.js';
-import { createBrainTools } from './pi-core-tools.js';
+import { isModuleNotFound, loadPiAi, resolvePiModelSpec } from './model-resolution.js';
 import { createServerLogger } from './server-log.js';
+
+type PiAgentCoreModule = typeof import('@mariozechner/pi-agent-core');
+
+export const PI_AGENT_CORE_MISSING_MESSAGE = 'install @mariozechner/pi-agent-core to use mode=pi-core';
+
+let piAgentCore: PiAgentCoreModule | null = null;
+
+export async function loadPiAgentCore(): Promise<PiAgentCoreModule> {
+  if (piAgentCore) return piAgentCore;
+  try {
+    piAgentCore = await import('@mariozechner/pi-agent-core');
+  } catch (err) {
+    if (isModuleNotFound(err, '@mariozechner/pi-agent-core')) throw new Error(PI_AGENT_CORE_MISSING_MESSAGE);
+    throw err;
+  }
+  return piAgentCore;
+}
+
+/** Load every optional dependency the pi-core path needs; throws a clear install hint. */
+export async function ensurePiCoreDeps(): Promise<void> {
+  await loadPiAi();
+  await loadPiAgentCore();
+}
 
 export interface PiCoreAgentConfig {
   name: string;
@@ -40,6 +60,9 @@ export interface PiCoreAgentConfig {
 
 export async function runPiCoreAgent(config: PiCoreAgentConfig): Promise<{ exitCode: number; finalStatus: string }> {
   const agentLog = createServerLogger({ component: `pi-core:${config.name}`, room: config.room });
+  const { getModel } = await loadPiAi();
+  const { Agent } = await loadPiAgentCore();
+  const { createBrainTools } = await import('./pi-core-tools.js');
   const { provider, id } = resolvePiModelSpec(config.model);
   const resolvedModel: Model<any> | undefined = getModel(provider as any, id as any);
 

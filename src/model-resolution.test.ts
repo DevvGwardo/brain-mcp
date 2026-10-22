@@ -1,4 +1,4 @@
-import { parseHermesModelSelection, resolvePiModelSpec } from './model-resolution.js';
+import { loadPiCatalog, parseHermesModelSelection, resolvePiModelSpec } from './model-resolution.js';
 
 function assert(condition: boolean, message: string) {
   if (!condition) throw new Error(`FAIL: ${message}`);
@@ -25,6 +25,16 @@ model:
   assert(selection.provider === 'minimax', 'reads the Hermes provider');
   assert(selection.model === 'MiniMax-M2.7', 'reads the Hermes default model');
 });
+
+test('resolvePiModelSpec works without the pi-ai catalog loaded', () => {
+  const explicit = resolvePiModelSpec('anthropic/claude-sonnet-4-20250514', { hermesSelection: {} });
+  assert(explicit.provider === 'anthropic' && explicit.source === 'explicit', 'keeps explicit provider without catalog');
+  const plain = resolvePiModelSpec('some-model', { hermesSelection: { provider: 'minimax' } });
+  assert(plain.provider === 'minimax' && plain.id === 'some-model', 'falls back to the requested id without catalog');
+});
+
+const catalogLoaded = await loadPiCatalog();
+assert(catalogLoaded, 'loads the optional pi-ai catalog on demand');
 
 test('resolvePiModelSpec falls back to Hermes current model for shorthand aliases', () => {
   const resolved = resolvePiModelSpec('sonnet', {

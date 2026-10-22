@@ -50,8 +50,8 @@ import type { ThinkingLevel } from '@mariozechner/pi-agent-core';
 import type { ThinkingBudgets } from '@mariozechner/pi-ai';
 import { BrainDB, type SessionStatus } from './db.js';
 import { runGateAndNotify, type GateResult } from './gate.js';
-import { resolvePiModelSpec } from './model-resolution.js';
-import { runPiCoreAgent } from './pi-core-agent.js';
+import { loadPiCatalog, resolvePiModelSpec } from './model-resolution.js';
+import { ensurePiCoreDeps, runPiCoreAgent } from './pi-core-agent.js';
 import { registerTmuxSessionRuntime, sh, tmux, tmuxTry } from './tmux-runtime.js';
 import { enqueueDaemonWatch } from './agent-watcher.js';
 
@@ -778,6 +778,18 @@ async function main() {
       console.error(`${C.red}Error:${C.reset} Not inside a tmux session. brain-conductor requires tmux for ${config.mode} mode. Use --pi-core for no-tmux execution.`);
       process.exit(1);
     }
+  }
+
+  // pi-ai / pi-agent-core are optional; only load them for the modes that need them.
+  if (config.mode === 'pi-core') {
+    try {
+      await ensurePiCoreDeps();
+    } catch (err: any) {
+      console.error(`${C.red}Error:${C.reset} ${err?.message ?? err}`);
+      process.exit(1);
+    }
+  } else if (config.mode === 'pi') {
+    await loadPiCatalog();
   }
 
   const db = new BrainDB(process.env.BRAIN_DB_PATH);

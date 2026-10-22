@@ -11,8 +11,8 @@
  */
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, rmSync, writeFileSync, existsSync, readFileSync, readdirSync, statSync, unlinkSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { AgentFailureRecord as PersistedAgentFailure, BrainDB } from './db.js';
 import { createServerLogger } from './server-log.js';
@@ -594,24 +594,16 @@ export async function spawnWithRecovery(
   const record = getOrCreateFailureRecord(db, agentId, agentName, room);
   const tmpDir = mkdtempSync(join(tmpdir(), SPAWN_TMP_PREFIX));
   const pidFile = join(tmpDir, 'pid');
-  const exitCodeFile = join(tmpDir, 'exit');
+  const watcherFile = join(tmpDir, 'wrapper.sh');
+  // Mark the caller's spawn dir (agent.log, prompt) live too, so temp cleanup
+  // leaves it alone while the agent runs even if the log is quiet.
+  const logDir = dirname(logFile);
+  const agentPidFile = basename(logDir).startsWith(SPAWN_TMP_PREFIX) && logDir !== tmpDir
+    ? join(logDir, 'agent.pid')
+    : null;
 
   // Pre-spawn checkpoint — save what we're trying to do
   savePreSpawnCheckpoint(db, room, agentId, agentName, task);
-
-  // Build the wrapper script that captures exit code + PID
-  const watcherFile = join(tmpDir, 'wrapper.sh');
-  const wrapperScript = [
-    `#!/bin/bash`,
-    `set -o pipefail`,
-    `echo $$ > "${pidFile}"`,
-    `${spawnCmd}`,
-    `exit_code=$?`,
-    `echo $exit_code > "${exitCodeFile}"`,
-    `exit $exit_code`,
-  ].join('\n');
-
-  writeFileSync(watcherFile, wrapperScript, { mode: 0o755 });
 
   // Build recovery context while we're trying to spawn
   const recoveryCtx = buildRecoveryContext(db, agentId, agentName, room);
@@ -626,6 +618,21 @@ export async function spawnWithRecovery(
     }
 
     onBeforeSpawn?.();
+
+    // Fresh exit-code file per attempt so a retry never reads a stale code.
+    const exitCodeFile = join(tmpDir, `exit-${attempt}`);
+    try { rmSync(exitCodeFile, { force: true }); } catch { /* best effort */ }
+    const wrapperScript = [
+      `#!/bin/bash`,
+      `set -o pipefail`,
+      `echo $$ > "${pidFile}"`,
+      ...(agentPidFile ? [`echo $$ > "${agentPidFile}"`] : []),
+      `${spawnCmd}`,
+      `exit_code=$?`,
+      `echo $exit_code > "${exitCodeFile}"`,
+      `exit $exit_code`,
+    ].join('\n');
+    writeFileSync(watcherFile, wrapperScript, { mode: 0o755 });
 
     let spawnedPid: number | null = null;
 
@@ -656,21 +663,22 @@ export async function spawnWithRecovery(
       proc.on('exit', onFinalExit);
 
       const startup = await waitForStartup(db, agentId, proc, spawnedPid, logFile, exitCodeFile, runtime);
-      if (startup.started) {
+      // A clean exit 0 inside the grace window is a finished run, not a
+      // failed start — retrying would repeat its side effects.
+      if (startup.started || startup.exitCode === 0) {
         startupConfirmed = true;
+        let exitCode: number | undefined;
         if (proc.exitCode !== null) {
           const failure = readFailureDetails(logFile, exitCodeFile);
-          reconcileSessionExit(
-            db,
-            agentId,
-            failure.exitCode ?? proc.exitCode ?? 0,
-            failure.error,
-          );
+          exitCode = failure.exitCode ?? proc.exitCode ?? 0;
+          reconcileSessionExit(db, agentId, exitCode, failure.error);
           proc.removeListener('exit', onFinalExit);
+        } else if (!startup.started) {
+          exitCode = 0;
         }
         // Success — clear failure record
         clearFailureRecord(db, agentId);
-        return { success: true, pid: spawnedPid!, attempt };
+        return { success: true, pid: spawnedPid!, attempt, exitCode };
       }
 
       proc.removeListener('exit', onFinalExit);
@@ -773,19 +781,54 @@ export function markGhostSession(db: BrainDB, agentId: string, agentName: string
 
 // ── Cleanup helper ─────────────────────────────────────────────────────────────
 
+export const SPAWN_PID_FILES = ['pid', 'agent.pid'];
+export const TEMP_FILE_MAX_AGE_MS = 60 * 60 * 1000;
+export const DEFAULT_TEMP_FILE_PATTERNS = [
+  SPAWN_TMP_PREFIX,
+  'brain-headless-',
+  'brain-recovery-',
+  'brain-prompt-',
+  'brain-swarm-',
+  'brain-watch-',
+  'brain-pid-',
+  'brain-exit-',
+  'brain-agent-',
+];
+
+function pidIsLive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err: any) {
+    return err?.code === 'EPERM';
+  }
+}
+
+/** True when one of the spawn dir's pid files points at a running process. */
+export function isSpawnDirLive(dir: string): boolean {
+  for (const name of SPAWN_PID_FILES) {
+    try {
+      const pid = Number.parseInt(readFileSync(join(dir, name), 'utf8').trim(), 10);
+      if (pidIsLive(pid)) return true;
+    } catch { /* missing or unreadable */ }
+  }
+  return false;
+}
+
 /**
  * For SPAWN_TMP_PREFIX dirs, return the most recent mtime among the dir
  * itself and its immediate children — long-running agents keep writing to
- * agent.log without bumping the parent dir's mtime.
+ * agent.log without bumping the parent dir's mtime. A dir whose pid file
+ * points at a live process is always fresh (returns Date.now()).
  */
 export function freshestMtime(dir: string, fallback: number): number {
+  if (isSpawnDirLive(dir)) return Date.now();
   let max = fallback;
   try {
-    const { readdirSync, statSync } = require('node:fs');
-    const { join: j } = require('node:path');
     for (const name of readdirSync(dir)) {
       try {
-        const m = statSync(j(dir, name)).mtimeMs;
+        const m = statSync(join(dir, name)).mtimeMs;
         if (m > max) max = m;
       } catch { /* skip */ }
     }
@@ -793,39 +836,36 @@ export function freshestMtime(dir: string, fallback: number): number {
   return max;
 }
 
-export function cleanupSpawnTempFiles(patterns: string[] = [
-  SPAWN_TMP_PREFIX,
-  'brain-recovery-',
-  'brain-pid-',
-  'brain-exit-',
-  'brain-prompt-',
-  'brain-agent-',
-]): number {
-  let removed = 0;
+export function cleanupSpawnTempFiles(
+  patterns: string[] = DEFAULT_TEMP_FILE_PATTERNS,
+  options: { dir?: string; maxAgeMs?: number; now?: number } = {},
+): number {
+  const root = options.dir ?? tmpdir();
+  const maxAge = options.maxAgeMs ?? TEMP_FILE_MAX_AGE_MS;
+  const now = options.now ?? Date.now();
+  let entries: string[];
   try {
-    const { readdirSync, unlinkSync, statSync } = require('node:fs');
-    const { join: j } = require('node:path');
-    const now = Date.now();
-    const maxAge = 60 * 60 * 1000; // 1 hour
-
-    for (const file of readdirSync(tmpdir())) {
-      if (!patterns.some((p) => file.startsWith(p))) continue;
-      const path = j(tmpdir(), file);
-      try {
-        const stat = statSync(path);
-        const mtimeMs = stat.isDirectory() && file.startsWith(SPAWN_TMP_PREFIX)
-          ? freshestMtime(path, stat.mtimeMs)
-          : stat.mtimeMs;
-        if (now - mtimeMs > maxAge) {
-          if (stat.isDirectory()) {
-            rmSync(path, { recursive: true, force: true });
-          } else {
-            unlinkSync(path);
-          }
-          removed++;
-        }
-      } catch { /* skip */ }
-    }
-  } catch { /* tmpdir not accessible */ }
+    entries = readdirSync(root);
+  } catch {
+    return 0;
+  }
+  let removed = 0;
+  for (const file of entries) {
+    if (!patterns.some((p) => file.startsWith(p))) continue;
+    const path = join(root, file);
+    try {
+      const stat = statSync(path);
+      const mtimeMs = stat.isDirectory() && file.startsWith(SPAWN_TMP_PREFIX)
+        ? freshestMtime(path, stat.mtimeMs)
+        : stat.mtimeMs;
+      if (now - mtimeMs <= maxAge) continue;
+      if (stat.isDirectory()) {
+        rmSync(path, { recursive: true, force: true });
+      } else {
+        unlinkSync(path);
+      }
+      removed++;
+    } catch { /* skip */ }
+  }
   return removed;
 }

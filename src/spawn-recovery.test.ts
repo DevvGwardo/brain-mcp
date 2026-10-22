@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BrainDB } from './db.js';
@@ -8,8 +8,11 @@ import {
   classifyError,
   clearFailureRecord,
   cleanupSpawnTempFiles,
+  DEFAULT_TEMP_FILE_PATTERNS,
   formatRecoveryReport,
+  freshestMtime,
   getOrCreateFailureRecord,
+  isSpawnDirLive,
   markGhostSession,
   recordSpawnFailure,
   reconcileSessionExit,
@@ -268,6 +271,126 @@ test('spawnWithRecovery confirms a live process and clears failures', async () =
 test('cleanupSpawnTempFiles is best effort', () => {
   const removed = cleanupSpawnTempFiles(['definitely-not-a-brain-test-prefix-']);
   assert(removed === 0, 'returns zero when no files match');
+});
+
+test('cleanupSpawnTempFiles keeps active spawn dirs and removes stale ones', () => {
+  const root = mkdtempSync(join(tmpdir(), 'cleanup-root-'));
+  try {
+    const old = (Date.now() - 3 * 60 * 60 * 1000) / 1000;
+    const makeDir = (name: string, files: Record<string, string>, freshFile?: string) => {
+      const dir = join(root, name);
+      mkdirSync(dir);
+      for (const [file, body] of Object.entries(files)) {
+        writeFileSync(join(dir, file), body);
+        if (file !== freshFile) utimesSync(join(dir, file), old, old);
+      }
+      utimesSync(dir, old, old);
+      return dir;
+    };
+
+    const fresh = makeDir('brain-spawn-fresh', { 'agent.log': 'running', 'prompt.txt': 'x' }, 'agent.log');
+    const stale = makeDir('brain-spawn-stale', { 'agent.log': 'old', exit: '0' });
+    const live = makeDir('brain-spawn-live', { 'agent.log': 'quiet', pid: String(process.pid) });
+    const deadPid = makeDir('brain-spawn-deadpid', { pid: '999999' });
+    const headless = join(root, 'brain-headless-123.sh');
+    writeFileSync(headless, '#!/bin/bash');
+    utimesSync(headless, old, old);
+    const unrelated = makeDir('not-brain-dir', { a: 'b' });
+
+    assert(freshestMtime(fresh, 0) > Date.now() - 60_000, 'freshestMtime sees the fresh child file');
+    assert(isSpawnDirLive(live), 'pid file pointing at this process is live');
+    assert(!isSpawnDirLive(stale), 'dir without a pid file is not live');
+
+    const removed = cleanupSpawnTempFiles(DEFAULT_TEMP_FILE_PATTERNS, { dir: root });
+    assert(existsSync(fresh), 'old dir with a fresh child file is kept');
+    assert(existsSync(live), 'old dir whose pid is alive is kept');
+    assert(!existsSync(stale), 'genuinely old spawn dir is removed');
+    assert(!existsSync(deadPid), 'old dir with a dead pid is removed');
+    assert(!existsSync(headless), 'old brain-headless- script is removed');
+    assert(existsSync(unrelated), 'unrelated dirs are untouched');
+    assert(removed === 3, `removes exactly the stale entries (got ${removed})`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('spawnWithRecovery treats a clean early exit 0 as success without retrying', async () => {
+  await withDb(async (db, dir) => {
+    db.registerSession('worker', 'room-a', undefined, 'quick-agent');
+    const counter = join(dir, 'runs.txt');
+    const result = await spawnWithRecovery(
+      db,
+      'room-a',
+      'quick-agent',
+      'worker',
+      'quick task',
+      `echo run >> "${counter}"; exit 0`,
+      join(dir, 'quick.log'),
+      undefined,
+      'py',
+    );
+    const runs = readFileSync(counter, 'utf8').trim().split('\n').length;
+    assert(result.success, 'clean exit 0 is a successful spawn');
+    assert(result.attempt === 1, 'reports first attempt');
+    assert(result.exitCode === 0, 'reports exit code 0');
+    assert(runs === 1, `command ran exactly once (ran ${runs}x)`);
+    assert(db.failure_get('quick-agent') === null, 'no failure record left behind');
+    const session = db.getSession('quick-agent');
+    assert(session?.status === 'done' || session?.status === 'failed', 'session is finalized');
+    assert(session?.exit_code === 0, 'session records exit code 0');
+  });
+});
+
+test('spawnWithRecovery does not reuse a previous attempt exit code', async () => {
+  await withDb(async (db, dir) => {
+    const counter = join(dir, 'count');
+    const cmd = [
+      `n=$(cat "${counter}" 2>/dev/null || echo 0)`,
+      `n=$((n+1))`,
+      `echo $n > "${counter}"`,
+      `if [ $n -eq 1 ]; then exit 7; fi`,
+      `kill -9 $$`,
+    ].join('; ');
+    const result = await spawnWithRecovery(
+      db,
+      'room-a',
+      'stale-exit-agent',
+      'worker',
+      'stale exit task',
+      cmd,
+      join(dir, 'never-written.log'),
+      undefined,
+      'py',
+    );
+    assert(!result.success, 'signal-killed attempts fail');
+    assert(readFileSync(counter, 'utf8').trim() === '3', 'retried up to the limit');
+    assert(result.error?.includes('code 7') === false, `later attempts do not read attempt 1's exit code (${result.error})`);
+  });
+});
+
+test('spawnWithRecovery marks the caller spawn dir live while the agent runs', async () => {
+  await withDb(async (db, dir) => {
+    const spawnDir = mkdtempSync(join(dir, 'brain-spawn-'));
+    const result = await spawnWithRecovery(
+      db,
+      'room-a',
+      'pid-agent',
+      'worker',
+      'pid task',
+      'sleep 3',
+      join(spawnDir, 'agent.log'),
+      undefined,
+      'py',
+    );
+    try {
+      assert(result.success, 'spawn succeeds');
+      assert(existsSync(join(spawnDir, 'agent.pid')), 'writes agent.pid into the caller spawn dir');
+      assert(isSpawnDirLive(spawnDir), 'caller spawn dir reads as live');
+    } finally {
+      try { process.kill(-result.pid!, 'SIGTERM'); } catch { /* best effort */ }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+  });
 });
 
 async function run() {
